@@ -10,9 +10,12 @@
 #include <linux/bits.h>
 #include <linux/device.h>
 #include <linux/io.h>
+#include <linux/list.h>
 #include <linux/mutex.h>
 #include <linux/spinlock.h>
 #include <linux/types.h>
+
+#include <cxl/hmu.h>
 
 #include "../hmu.h"
 
@@ -182,6 +185,7 @@ struct cxl_hmu_block {
 	struct mutex		lock;
 	unsigned int		num_inst;
 	struct cxl_hmu_inst	*inst[CXL_HMU_MAX_INST];
+	struct list_head	node;		/* the probed blocks; the clients lock */
 };
 
 struct cxl_hmu_inst {
@@ -190,9 +194,9 @@ struct cxl_hmu_inst {
 	void __iomem		*base;		/* block base + 0x10 + INSTLEN * index */
 	unsigned int		index;
 	/*
-	 * The vector of the instance's Interrupt Message Number, or -1. The
-	 * core requests nothing on it: a holder that wants the interrupt
-	 * requests it, shared, and starts with CXL_HMU_START_IRQ.
+	 * The vector of the instance's Interrupt Message Number, or -1. It is
+	 * requested, shared, by whoever wants the interrupt: perf for its
+	 * PMU, the core for a client that claimed with a notify.
 	 */
 	int			irq;
 	struct cxl_hmu_caps	caps;		/* decoded once at probe */
@@ -216,14 +220,19 @@ struct cxl_hmu_inst {
 	bool			enabled;	/* hardware enabled */
 	unsigned long		overflows;	/* hotlist overflows since the last start */
 	unsigned long		dropped;	/* entries the holder discarded since then */
+	/* What a client claimed with a notify; the holder */
+	cxl_hmu_notify_fn	notify;
+	void			*notify_arg;
+	struct list_head	binds;		/* the clients bound; the clients lock */
 };
 #define to_cxl_hmu_inst(d) container_of(d, struct cxl_hmu_inst, dev)
 
 void cxl_hmu_pick_epoch(const struct cxl_hmu_inst *inst, u64 target_us, u8 *scale, u16 *mult);
 
 /*
- * The instance library. An instance has one holder at a time, first come,
- * first served.
+ * The instance library, under the client interface of include/cxl/hmu.h.
+ * An instance has one holder at a time, first come, first served. perf
+ * uses this directly, since it holds an instance it has not started.
  *
  * __cxl_hmu_claim() takes the instance for @who with @cfg, or with the
  * configuration staged in sysfs if @cfg is NULL, and writes no register.
@@ -245,7 +254,6 @@ void cxl_hmu_pick_epoch(const struct cxl_hmu_inst *inst, u64 target_us, u8 *scal
 
 int __cxl_hmu_claim(struct cxl_hmu_inst *inst, const char *who,
 		    const struct cxl_hmu_config *cfg);
-void cxl_hmu_release(struct cxl_hmu_inst *inst);
 int cxl_hmu_check_threshold(struct cxl_hmu_inst *inst);
 int __cxl_hmu_start(struct cxl_hmu_inst *inst, unsigned int flags);
 void cxl_hmu_stop(struct cxl_hmu_inst *inst);
@@ -255,8 +263,9 @@ void cxl_hmu_stop(struct cxl_hmu_inst *inst);
  * to @entries, advances the head and acknowledges the status bits it read.
  * An entry is the unit number in the upper bits and the count in the low
  * inst->live_width bits. With @entries NULL the entries are discarded and
- * counted in "dropped". cxl_hmu_pending() is true if an interrupt status
- * bit is set, for the handler of a shared vector.
+ * counted in "dropped". cxl_hmu_account_dropped() adds to it what a holder
+ * drained and then could not use. cxl_hmu_pending() is true if an interrupt
+ * status bit is set, for the handler of a shared vector.
  */
 /*
  * The hotlist overflowed and hot units were lost for it. Not set for an
@@ -268,8 +277,14 @@ void cxl_hmu_stop(struct cxl_hmu_inst *inst);
 
 unsigned int cxl_hmu_drain(struct cxl_hmu_inst *inst, u64 *entries,
 			   unsigned int max, unsigned int *flags);
+void cxl_hmu_account_dropped(struct cxl_hmu_inst *inst, unsigned int nr);
 bool cxl_hmu_pending(struct cxl_hmu_inst *inst);
 
+/*
+ * perf is part of this module and not a client: it needs the raw entries,
+ * its own interrupt handler and a claim it can hold stopped. These
+ * three calls are the only ones the core makes to it.
+ */
 #if IS_ENABLED(CONFIG_CXL_HMU_PERF)
 int cxl_hmu_perf_init(void);
 void cxl_hmu_perf_exit(void);

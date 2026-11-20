@@ -246,6 +246,7 @@ config CXL_ATL
 config CXL_HMU
 	tristate "CXL: Hotness Monitoring Unit driver"
 	depends on 64BIT
+	depends on CXL_REGION
 	help
 	  Driver for CXL Hotness Monitoring Units (CXL r4.0 section 8.2.8),
 	  which report the units of device memory accessed more than a

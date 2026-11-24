@@ -414,7 +414,9 @@ Below report types are supported.
 - ``hw_hot``: A hardware memory hotness monitor found the memory hot.  The
   address range is that of physical memory.  Reports of this type are
   submitted by the driver of the hardware, and are enabled and disabled in
-  the interface of that driver, not in a producer directory.
+  the interface of that driver, not in a producer directory.  For example,
+  the CXL Hotness Monitoring Unit driver submits one for each host physical
+  address range of a hot unit (see Documentation/trace/cxl-hmu.rst).
 
 The data attribute probe supports the reports.  The probes can be configured to
 hit for a given memory region if a specific type of valid reports that are

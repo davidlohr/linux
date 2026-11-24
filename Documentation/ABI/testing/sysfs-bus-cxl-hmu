@@ -166,3 +166,59 @@ Description:
 		for an in-kernel client, those a read could not hand over to
 		the client, the ones without System RAM behind them
 		included.
+
+
+What:		/sys/bus/cxl/devices/hmu_memX.Y/hmu_memX.Y.Z/damon_report
+Date:		November, 2026
+KernelVersion:	v7.5
+Contact:	linux-cxl@vger.kernel.org
+Description:
+		(RW) Only with the cxl_hmu_damon module
+		(CONFIG_CXL_HMU_DAMON). Whether the hot units of the instance
+		are reported to DAMON: 0 or 1. Writing 1 claims the instance
+		for the client "damon" with the staged configuration and
+		starts it; each host physical address range of a hot unit is
+		then submitted as a DAMON report of type hw_hot, with the
+		hotness count of the unit as its count: in epoch mode what the
+		device counted, in always-on mode the hotness threshold,
+		either times the down-sampling factor. The hotlist is read when the
+		instance interrupts, at half the hotlist or on an overflow,
+		and poll_ms milliseconds after it was last read, a parameter
+		of the module. An instance that cannot interrupt, or whose
+		interrupt vector another driver holds unshared, is read only
+		then. The write fails with what the claim failed with: -EBUSY
+		if the instance is held, -EINVAL or -EOPNOTSUPP for a staged
+		value the instance cannot take. Writing 0 stops the instance
+		and releases it. A write of 1 while it is on stops it first,
+		so it takes the staged configuration anew. See
+		Documentation/trace/cxl-hmu.rst.
+
+
+What:		/sys/bus/cxl/devices/hmu_memX.Y/hmu_memX.Y.Z/damon_ranges_read
+What:		/sys/bus/cxl/devices/hmu_memX.Y/hmu_memX.Y.Z/damon_reports
+What:		/sys/bus/cxl/devices/hmu_memX.Y/hmu_memX.Y.Z/damon_held
+Date:		December, 2026
+KernelVersion:	v7.5
+Contact:	linux-cxl@vger.kernel.org
+Description:
+		(RO) Only with the cxl_hmu_damon module. What the client did
+		since damon_report was last written 1; a write of 1 starts
+		them from 0, a write of 0 leaves them to be read.
+
+		damon_ranges_read: the host physical address ranges of hot
+		units read from the instance.
+
+		damon_reports: the reports DAMON took. Ranges that touch, with
+		counts within the same power of two, are one report, so this
+		is at most damon_ranges_read. What a scheme then did with them
+		is in the statistics of the scheme
+		(Documentation/ABI/testing/sysfs-kernel-mm-damon).
+
+		damon_held: the times DAMON refused a report, because a scheme
+		has yet to see the reports DAMON's queue is full of, or keeps
+		as much reported memory as its quota takes within the window
+		of its filter. The report is kept and tried again at least
+		every poll_ms, and the instance is not read in the meantime:
+		its hotlist fills and the device loses what it finds hot. A
+		count that grows together with overflows therefore says that
+		the scheme, not the device, limits what is acted on.

@@ -278,6 +278,164 @@ when the instance's interrupt notifies it, and releases the instance, which
 stops it. While a client holds an instance, the instance's owner attribute
 shows the client's name and perf_event_open() on its PMU fails with -EBUSY.
 
+Reporting to DAMON
+------------------
+
+With CONFIG_CXL_HMU_DAMON the client cxl_hmu_damon reports hot units to
+DAMON (see :ref:`Data Attributes Reporting <damon_design_attr_reporting>` in
+the DAMON design document). The module is not loaded automatically. It gives
+every instance a damon_report attribute::
+
+    # modprobe cxl_hmu_damon
+    # cd /sys/bus/cxl/devices/hmu_mem0.0/hmu_mem0.0.0
+    # echo 2097152 > unit_size
+    # echo 16 > hotness_threshold
+    # echo 100000 > epoch_us
+    # echo 1 > damon_report
+    # cat owner
+    damon
+
+The write claims the instance with the staged configuration and starts it,
+and fails with the error of the claim: -EBUSY if a perf event or another
+client holds the instance, -EINVAL or -EOPNOTSUPP for a staged value it
+cannot take. From then on the client reads the hotlist when the instance
+interrupts, at half the hotlist or on an overflow, and submits DAMON reports
+of type hw_hot for the host physical address ranges of the hot units: ranges
+that touch are reported as one, so a report covers hot units and nothing
+else. The count of a report is the hotness count of the unit, and ranges are
+only reported as one while their counts are within the same power of two;
+the report then has the highest of them. Units that touch and differ by more
+are reported apart, so a hot set whose units differ in that way from one to
+the next makes a report per unit, and a region per unit for the scheme to
+walk. Of the units smaller than a page that one read finds on the same page,
+only the hottest is reported; reports of the page from different reads add
+up as any others do. Of what one read gathered the hottest is submitted
+first. An instance is also read poll_ms milliseconds after it was last read,
+a module parameter, 100 by default and at least 1: few or large units reach
+half the hotlist late, and an instance may have no interrupt, or a vector that
+another driver holds unshared. A unit on an interleaved region has one range
+for each interleave granule, and these do not touch. Writing 0 stops the
+instance and releases it; so do unbinding the driver and unloading the
+module.
+
+A device may give an instance the interrupt vector of a CPMU, which the
+cxl_pmu driver requests unshared. With cxl_pmu bound first the instance has
+no PMU, and is read every poll_ms and not on its interrupt. In the other
+order the vector is held shared, for the PMU of the instance from the time
+the CHMU driver binds, or else while the instance is started, and cxl_pmu
+fails to bind to that CPMU with -EBUSY.
+
+A report is an address range, a count and the time it was submitted. DAMON
+keeps a bounded number of them, the newest: what a busy instance reports
+beyond that between two looks of DAMON is overwritten, unless a scheme with
+a report_made filter has yet to see it. Then DAMON refuses the new report,
+as it does while such a scheme keeps as much reported memory as its quota
+takes within the window of the filter. The client keeps a refused report,
+tries again at least every poll_ms, and reads nothing more from the hotlist
+until DAMON has taken it: such a scheme sets the pace at which the instance
+is read, and its quota bounds that. The hotlist then fills, the device loses
+the hot units it finds and overflows grows, which is expected under a quota
+smaller than what the device reports. A unit that stays hot is reported
+again and acted on when the quota gets to it; one that the device reports a
+single time and loses is not acted on, and neither is one that waited for
+longer than the window. Otherwise the client does not know whether anything
+uses its reports. The module parameter max_ranges_per_sec, 0 by default for
+no limit, bounds how many host physical address ranges an instance is read
+for per second, spread over tenths of a second. What is not read waits in
+the hotlist, and when that is full the device loses the hot units it finds,
+which overflows counts: set it to what the user of the reports can take, for
+one the size quota of a DAMON scheme divided by the unit size, and to less
+than DAMON's queue holds between two looks. The entries of a read that have
+no System RAM behind them, and those that a read that ended in an error did
+not hand over, are counted in dropped.
+
+DAMON uses the reports through a scheme of a physical address space context
+with a report_made filter of type hw_hot among its core filters: each time
+the scheme is applied, the filter matches the address ranges reported within
+its window, report_window_ms, and splits the regions of the context at their
+boundaries, so the action is applied to the reported ranges and to nothing
+else. The monitoring results of the context play no part, and neither do its
+regions. The scheme should be applied about once per epoch, and the instance
+is read at least every poll_ms. A reported range is offered to the scheme
+once: the scheme forgets it when it tried the action on it. While the quota of the
+scheme is full, the reported ranges it was not applied to are so kept for
+when the quota has room. A range that was
+last reported longer ago than the window, ten seconds by default, is not
+acted on: the scheme neither collects such a report nor keeps such a range,
+so a unit has to stay hot, and be reported again, to be acted on later than
+that. DAMON has no threshold of its own for the count: hotness_threshold
+alone decides what is reported, every reported range matches, and the count
+only decides what a quota that cannot take all of it takes first. Under a
+quota the scheme takes the ranges with the highest counts first, by the
+power of two the count has reached, and keeps the others for as long as the
+window allows. It chooses among what it keeps, which is as much as the quota
+takes within the window: the window has to be longer than the reset interval
+of the quota, or the ranges are taken in address order, and the longer it
+is, the more there is to choose from. The counts of the reports for a range
+are added up while it is kept, so a unit that is reported epoch after epoch
+without being acted on rises above one that was reported once. That needs
+epoch mode: in always-on mode the device gives no valid count, every report
+has the configured threshold times the down-sampling factor, and the scheme
+takes the ranges in address order unless they are reported more than once
+within the window. The reports are host physical addresses in bytes, so the
+context keeps the default addr_unit of 1. For example, to promote what the
+instance above reports to node 0, at no more than 128 MiB per second, where
+the memory of the device is the 1 GiB System RAM range
+0x290000000-0x2cfffffff::
+
+    # echo N > /sys/module/damon_stat/parameters/enabled  # if built
+    # cd /sys/kernel/mm/damon/admin/kdamonds
+    # echo 1 > nr_kdamonds; echo 1 > 0/contexts/nr_contexts
+    # cd 0/contexts/0
+    # echo paddr > operations
+    # echo 1 > targets/nr_targets
+    # echo 1 > targets/0/regions/nr_regions
+    # echo $((0x290000000)) > targets/0/regions/0/start
+    # echo $((0x2d0000000)) > targets/0/regions/0/end
+    # echo 100000 > monitoring_attrs/intervals/sample_us
+    # echo 100000 > monitoring_attrs/intervals/aggr_us
+    # cd schemes
+    # echo 1 > nr_schemes
+    # cd 0
+    # echo migrate_hot > action
+    # echo 0 > target_nid
+    # echo 18446744073709551615 > access_pattern/sz/max
+    # echo 4294967295 > access_pattern/nr_accesses/max
+    # echo 4294967295 > access_pattern/age/max
+    # echo $((128*1024*1024)) > quotas/bytes
+    # echo 1000 > quotas/reset_interval_ms
+    # echo 0 > quotas/fail_charge_num
+    # echo 1 > quotas/fail_charge_denom
+    # echo 1 > core_filters/nr_filters
+    # cd core_filters/0
+    # echo report_made > type
+    # echo hw_hot > filter_report_type
+    # echo Y > matching; echo Y > allow
+    # echo on > /sys/kernel/mm/damon/admin/kdamonds/0/state
+
+The two fail_charge files make the size quota count the memory that was
+migrated. By default a reported range is charged in full, also when nothing
+in it could be migrated, for one because the device reported it once more
+before it saw the memory go cold. The quota weights stay 0: they do not
+apply to reported ranges, which the count orders. With a quota far below
+what the instance reports the backlog stays in the hotlist, and the device
+loses the hot units it finds meanwhile, which overflows counts.
+max_ranges_per_sec is not needed with such a scheme.
+
+Three more attributes of the instance count what the client did since
+damon_report was last written 1: damon_ranges_read, the ranges of hot units
+read from the instance; damon_reports, the reports DAMON took, ranges that
+touch being one report; and damon_held, the times DAMON refused a report.
+With the scheme's sz_applied and pgmigrate_success of
+/proc/vmstat they follow the hot memory from the device to its new node.
+
+The reports can also be seen in the monitoring results, through a probe
+with a report_made filter of type hw_hot: at each sampling interval a region
+of the context counts a hit if a report made within the last sampling
+interval covers the one address sampled in it (:ref:`Data Attributes-only
+Monitoring <damon_design_attrs_only_monitoring>`). That shows where the hot
+units are; a scheme that acts on regions with hits acts on whole regions.
+
 Trace events
 ============
 

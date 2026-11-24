@@ -251,8 +251,8 @@ config CXL_HMU
 	  Driver for CXL Hotness Monitoring Units (CXL r4.0 section 8.2.8),
 	  which report the units of device memory accessed more than a
 	  threshold number of times. Each instance of a unit is a device with
-	  its capabilities in sysfs, held by one user at a time: the perf
-	  PMU below, while an event is open on it.
+	  its capabilities in sysfs, used by one of the options below at a
+	  time: whichever takes it first holds it until it is done.
 
 	  If unsure say N.
 
@@ -265,4 +265,22 @@ config CXL_HMU_PERF
 	  a perf PMU whose AUX buffer carries the raw hotlist, for perf record
 	  and perf report. An open event holds the instance; opening one on
 	  an instance held by another user fails with -EBUSY.
+
+config CXL_HMU_DAMON
+	tristate "CXL HMU report producer for DAMON"
+	depends on CXL_HMU && DAMON_PADDR
+	help
+	  Give each CHMU instance a "damon_report" attribute. While it is 1,
+	  the host physical address ranges of the units the instance finds
+	  hot are submitted to DAMON as reports of type hw_hot. A scheme of
+	  a physical address space DAMON context acts on the reported
+	  ranges through a report_made scheme filter, and a probe with a
+	  report_made filter shows them in the monitoring results. What is
+	  done with the memory, for example promoting it with a migrate_hot
+	  scheme, is set up in the DAMON sysfs interface (DAMON_SYSFS).
+
+	  If built as a module, it is called cxl_hmu_damon and is not loaded
+	  automatically.
+
+	  If unsure say N.
 endif

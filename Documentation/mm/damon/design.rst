@@ -388,6 +388,10 @@ Below report types are supported.
   address range of the memory to report for.  This type of report is not
   automatically generated and submitted to DAMON.  The user should manually
   generate and submit each report using the interface.
+- ``hw_hot``: A hardware memory hotness monitor found the memory hot.  The
+  address range is that of physical memory.  Reports of this type are
+  submitted by the driver of the hardware, and are enabled and disabled in
+  the interface of that driver, not in a producer directory.
 
 The data attribute probe supports the reports.  The probes can be configured to
 hit for a given memory region if a specific type of valid reports that are

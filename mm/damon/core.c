@@ -7,6 +7,7 @@
 
 #include <linux/damon.h>
 #include <linux/delay.h>
+#include <linux/export.h>
 #include <linux/freezer.h>
 #include <linux/kthread.h>
 #include <linux/memcontrol.h>
@@ -2398,6 +2399,7 @@ int damon_submit_report(struct damon_report *report)
 	atomic_cmpxchg(&queue->lock, 1, 0);
 	return 0;
 }
+EXPORT_SYMBOL_GPL(damon_submit_report);
 
 /**
  * damon_report_exist() - Find if a report of a given condition exists.

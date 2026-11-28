@@ -2350,14 +2350,12 @@ int damos_walk(struct damon_ctx *ctx, struct damos_walk_control *control)
  * @lock:	Represent if this queue is being used by someone.
  * @tail:	Tail of the queue.
  * @size:	Size of the queue.
- * @nr_reports:	Number of reports stored in the queue.
  * @reports:	Array of &struct damon_report.
  */
 struct damon_report_queue {
 	atomic_t lock;
 	unsigned int tail;
 	unsigned int size;
-	unsigned int nr_reports;
 	struct damon_report *reports;
 };
 

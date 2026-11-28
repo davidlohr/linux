@@ -781,6 +781,8 @@ struct damon_report {
 /* private: */
 	/* when this report is generated */
 	unsigned long jiffies;
+	/* synchronize reader/writer */
+	seqcount_t seq;
 };
 
 /**

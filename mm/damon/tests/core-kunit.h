@@ -2136,6 +2136,602 @@ static void damon_test_feed_loop_next_input(struct kunit *test)
 			damon_feed_loop_next_input(last_input, 2000));
 }
 
+/* Make the report that was submitted last @ms milliseconds older */
+static void damon_test_age_last_report(unsigned int ms)
+{
+	struct damon_report_queue *queue = &damon_report_queue;
+	unsigned int last = atomic_read(&queue->tail) - 1;
+
+	queue->reports[last % queue->size].jiffies -= msecs_to_jiffies(ms);
+}
+
+/*
+ * A DAMOS_FILTER_TYPE_REPORT_MADE filter for reports of type hw_hot that
+ * are made from now on, with a window of a second and room for reports.
+ */
+static struct damos_filter *damos_test_new_report_filter(void)
+{
+	struct damos_filter *f;
+
+	f = damos_new_filter(DAMOS_FILTER_TYPE_REPORT_MADE, true, true);
+	if (!f)
+		return NULL;
+	f->report_type = DAMON_REPORT_TYPE_HW_HOT;
+	f->report_window = 1000;
+	f->report_pos = atomic_read(&damon_report_queue.tail);
+	damos_filter_collect_reports(f);
+	if (!f->reports) {
+		damos_destroy_filter(f);
+		return NULL;
+	}
+	return f;
+}
+
+/*
+ * A context with a target of one region, and @s with such a filter as its
+ * only core filter
+ */
+static struct damos_filter *damos_test_report_scheme(struct kunit *test,
+		struct damon_ctx **ctxp, struct damon_target **tp,
+		struct damos *s, unsigned long start, unsigned long end)
+{
+	struct damon_ctx *ctx = damon_new_ctx();
+	struct damon_target *t;
+	struct damon_region *r;
+	struct damos_filter *f;
+
+	if (!ctx)
+		kunit_skip(test, "context alloc fail");
+	t = damon_new_target();
+	if (!t) {
+		damon_destroy_ctx(ctx);
+		kunit_skip(test, "target alloc fail");
+	}
+	damon_add_target(ctx, t);
+	r = damon_new_region(start, end);
+	f = damos_test_new_report_filter();
+	if (!r || !f) {
+		if (r)
+			damon_free_region(r);
+		if (f)
+			damos_destroy_filter(f);
+		damon_destroy_ctx(ctx);
+		kunit_skip(test, "region or filter alloc fail");
+	}
+	damon_add_region(r, t);
+	ctx->min_region_sz = 1;
+	INIT_LIST_HEAD(&s->core_filters);
+	INIT_LIST_HEAD(&s->quota.goals);
+	list_add_tail(&f->list, &s->core_filters);
+	*ctxp = ctx;
+	*tp = t;
+	return f;
+}
+
+/*
+ * A DAMOS_FILTER_TYPE_REPORT_MADE filter matches what a report covers, splits
+ * regions at the boundaries of the reports, forgets what the action was
+ * tried on, and ignores reports that are of another type or older than its
+ * window.
+ */
+static void damos_test_filter_report_made(struct kunit *test)
+{
+	static const unsigned long ends[] = {110, 120, 140, 150, 200};
+	static const bool matches[] = {false, true, false, true, false};
+	struct damon_report reports[] = {
+		{ .type = DAMON_REPORT_TYPE_HW_HOT,
+		  .addr_range = { .start = 140, .end = 150 }, .count = 1 },
+		{ .type = DAMON_REPORT_TYPE_USER_REPORT,
+		  .addr_range = { .start = 160, .end = 170 }, .count = 1 },
+		{ .type = DAMON_REPORT_TYPE_HW_HOT,
+		  .addr_range = { .start = 110, .end = 120 }, .count = 1 },
+	};
+	struct damon_target *t;
+	struct damon_region *r;
+	struct damos_filter *f;
+	struct damon_ctx *ctx;
+	struct damos s = {0};
+	int i, err;
+
+	f = damos_test_report_scheme(test, &ctx, &t, &s, 100, 200);
+	r = damon_first_region(t);
+
+	/* a report that is older than the window is not collected */
+	KUNIT_ASSERT_EQ(test, damon_submit_report(&reports[0]), 0);
+	damon_test_age_last_report(1100);
+	damos_collect_reports(&s);
+	KUNIT_EXPECT_FALSE(test, damos_filter_match(ctx, t, r, f, 1, &err));
+	KUNIT_EXPECT_EQ(test, damon_nr_regions(t), 1);
+	KUNIT_EXPECT_EQ(test, f->nr_reports, 0);
+
+	/* one that is younger is, however long ago the last apply was */
+	for (i = 0; i < ARRAY_SIZE(reports); i++)
+		KUNIT_ASSERT_EQ(test, damon_submit_report(&reports[i]), 0);
+	damon_test_age_last_report(900);
+	damos_collect_reports(&s);
+
+	/* the walk of a scheme: each region is what a report covers, or not */
+	i = 0;
+	damon_for_each_region(r, t) {
+		KUNIT_ASSERT_LT(test, i, ARRAY_SIZE(ends));
+		KUNIT_EXPECT_EQ(test, matches[i],
+				damos_filter_match(ctx, t, r, f, 1, &err));
+		KUNIT_EXPECT_EQ(test, err, 0);
+		KUNIT_EXPECT_EQ(test, r->ar.end, ends[i]);
+		i++;
+	}
+	KUNIT_EXPECT_EQ(test, i, ARRAY_SIZE(ends));
+
+	/* nothing matches once the action was tried on all of it */
+	damon_for_each_region(r, t)
+		damos_reports_offered(&s, r);
+	damos_collect_reports(&s);
+	KUNIT_EXPECT_EQ(test, f->nr_reports, 0);
+	damon_for_each_region(r, t)
+		KUNIT_EXPECT_FALSE(test,
+				damos_filter_match(ctx, t, r, f, 1, &err));
+	KUNIT_EXPECT_EQ(test, damon_nr_regions(t), ARRAY_SIZE(ends));
+
+	damos_destroy_filter(f);
+	damon_destroy_ctx(ctx);
+}
+
+/*
+ * Address ranges of reports that overlap are made disjoint, and what more
+ * than one report covers has the time of the latest and the sum of the
+ * counts.  Address ranges that touch stay apart.
+ */
+static void damos_test_filter_overlay_reports(struct kunit *test)
+{
+	static const struct damos_filter_report expects[] = {
+		{ .ar = { .start = 100, .end = 150 }, .time = 1, .count = 2 },
+		{ .ar = { .start = 150, .end = 200 }, .time = 2, .count = 5 },
+		{ .ar = { .start = 200, .end = 250 }, .time = 2, .count = 3 },
+		{ .ar = { .start = 250, .end = 300 }, .time = 3, .count = 1 },
+		{ .ar = { .start = 400, .end = 450 }, .time = 5, .count = 1 },
+		{ .ar = { .start = 450, .end = 500 }, .time = 5, .count = 5 },
+		{ .ar = { .start = 500, .end = 600 }, .time = 5, .count = 1 },
+		{ .ar = { .start = 700, .end = 800 }, .time = 7,
+		  .count = UINT_MAX },
+	};
+	struct damos_filter_report reports[ARRAY_SIZE(expects) + 1] = {
+		{ .ar = { .start = 100, .end = 200 }, .time = 1, .count = 2 },
+		{ .ar = { .start = 150, .end = 250 }, .time = 2, .count = 3 },
+		{ .ar = { .start = 250, .end = 300 }, .time = 3, .count = 1 },
+		{ .ar = { .start = 400, .end = 600 }, .time = 5, .count = 1 },
+		{ .ar = { .start = 450, .end = 500 }, .time = 4, .count = 4 },
+		{ .ar = { .start = 700, .end = 800 }, .time = 7,
+		  .count = UINT_MAX - 1 },
+		{ .ar = { .start = 700, .end = 800 }, .time = 6, .count = 5 },
+	};
+	unsigned int nr, i;
+
+	nr = damos_filter_overlay_reports(reports, 7, ARRAY_SIZE(reports));
+	KUNIT_ASSERT_EQ(test, nr, ARRAY_SIZE(expects));
+	for (i = 0; i < nr; i++) {
+		KUNIT_EXPECT_EQ(test, reports[i].ar.start, expects[i].ar.start);
+		KUNIT_EXPECT_EQ(test, reports[i].ar.end, expects[i].ar.end);
+		KUNIT_EXPECT_EQ(test, reports[i].time, expects[i].time);
+		KUNIT_EXPECT_EQ(test, reports[i].count, expects[i].count);
+	}
+
+	/*
+	 * Without room for the part that two cover, the two become one, with
+	 * the higher count, not the sum
+	 */
+	reports[0] = (struct damos_filter_report){
+		.ar = { .start = 100, .end = 200 }, .time = 2, .count = 2 };
+	reports[1] = (struct damos_filter_report){
+		.ar = { .start = 150, .end = 250 }, .time = 1, .count = 3 };
+	KUNIT_EXPECT_EQ(test, damos_filter_overlay_reports(reports, 2, 2), 1);
+	KUNIT_EXPECT_EQ(test, reports[0].ar.start, 100);
+	KUNIT_EXPECT_EQ(test, reports[0].ar.end, 250);
+	KUNIT_EXPECT_EQ(test, reports[0].time, 2);
+	KUNIT_EXPECT_EQ(test, reports[0].count, 3);
+}
+
+/*
+ * A DAMOS_FILTER_TYPE_REPORT_MADE filter drops what the action of its scheme
+ * was applied to, and what no report covered for the window.  The rest is
+ * kept.
+ */
+static void damos_test_reports_offered(struct kunit *test)
+{
+	struct damos_filter_report ranges[] = {
+		{ .ar = { .start = 10, .end = 20 } },
+		{ .ar = { .start = 40, .end = 60 } },
+		{ .ar = { .start = 80, .end = 90 } },
+	};
+	struct damon_region r = {0};
+	struct damos_filter *f;
+	struct damos s = {0};
+	int i;
+
+	f = damos_test_new_report_filter();
+	if (!f)
+		kunit_skip(test, "filter alloc fail");
+	INIT_LIST_HEAD(&s.core_filters);
+	list_add_tail(&f->list, &s.core_filters);
+	for (i = 0; i < ARRAY_SIZE(ranges); i++)
+		ranges[i].time = jiffies;
+	memcpy(f->reports, ranges, sizeof(ranges));
+	f->nr_reports = ARRAY_SIZE(ranges);
+
+	/* a region that was not reported */
+	r.ar = (struct damon_addr_range){ .start = 20, .end = 40 };
+	damos_reports_offered(&s, &r);
+	damos_collect_reports(&s);
+	KUNIT_EXPECT_EQ(test, f->nr_reports, 3);
+
+	/* all of an address range */
+	r.ar = (struct damon_addr_range){ .start = 10, .end = 20 };
+	damos_reports_offered(&s, &r);
+	damos_collect_reports(&s);
+	KUNIT_ASSERT_EQ(test, f->nr_reports, 2);
+	KUNIT_EXPECT_EQ(test, f->reports[0].ar.start, 40);
+
+	/* the quota was exceeded at 50: the rest is kept */
+	r.ar = (struct damon_addr_range){ .start = 40, .end = 50 };
+	damos_reports_offered(&s, &r);
+	damos_collect_reports(&s);
+	KUNIT_ASSERT_EQ(test, f->nr_reports, 2);
+	KUNIT_EXPECT_EQ(test, f->reports[0].ar.start, 50);
+	KUNIT_EXPECT_EQ(test, f->reports[0].ar.end, 60);
+
+	/* the end of an address range: what lies before is kept */
+	r.ar = (struct damon_addr_range){ .start = 85, .end = 90 };
+	damos_reports_offered(&s, &r);
+	damos_collect_reports(&s);
+	KUNIT_ASSERT_EQ(test, f->nr_reports, 2);
+	KUNIT_EXPECT_EQ(test, f->reports[0].ar.start, 50);
+	KUNIT_EXPECT_EQ(test, f->reports[1].ar.start, 80);
+	KUNIT_EXPECT_EQ(test, f->reports[1].ar.end, 85);
+
+	/* a region that holds more than one address range */
+	f->reports[1] = (struct damos_filter_report){
+		.ar = { .start = 60, .end = 70 }, .time = jiffies };
+	f->reports[2] = (struct damos_filter_report){
+		.ar = { .start = 75, .end = 95 }, .time = jiffies };
+	f->nr_reports = 3;
+	r.ar = (struct damon_addr_range){ .start = 50, .end = 80 };
+	damos_reports_offered(&s, &r);
+	damos_collect_reports(&s);
+	KUNIT_ASSERT_EQ(test, f->nr_reports, 1);
+	KUNIT_EXPECT_EQ(test, f->reports[0].ar.start, 80);
+	KUNIT_EXPECT_EQ(test, f->reports[0].ar.end, 95);
+
+	/* the middle of an address range: both sides are kept */
+	r.ar = (struct damon_addr_range){ .start = 85, .end = 90 };
+	damos_reports_offered(&s, &r);
+	damos_collect_reports(&s);
+	KUNIT_ASSERT_EQ(test, f->nr_reports, 2);
+	KUNIT_EXPECT_EQ(test, f->reports[0].ar.start, 80);
+	KUNIT_EXPECT_EQ(test, f->reports[0].ar.end, 85);
+	KUNIT_EXPECT_EQ(test, f->reports[1].ar.start, 90);
+	KUNIT_EXPECT_EQ(test, f->reports[1].ar.end, 95);
+
+	/* last reported longer ago than the window */
+	f->reports[0].time -= msecs_to_jiffies(1100);
+	f->reports[1].time -= msecs_to_jiffies(1100);
+	damos_collect_reports(&s);
+	KUNIT_EXPECT_EQ(test, f->nr_reports, 0);
+
+	damos_destroy_filter(f);
+}
+
+/*
+ * A report is refused rather than written over a place of the queue that is
+ * kept for a scheme that uses its type, or when the scheme has no room for the
+ * memory it covers, and only then.
+ */
+static void damon_test_keep_reports(struct kunit *test)
+{
+	struct damon_report report = {
+		.type = DAMON_REPORT_TYPE_USER_REPORT,
+		.addr_range = {.start = 0, .end = 100},
+		.count = 1,
+	};
+	struct damon_report other = {
+		.type = DAMON_REPORT_TYPE_HW_HOT,
+		.addr_range = {.start = 0, .end = 100},
+		.count = 1,
+	};
+	unsigned int pos = atomic_read(&damon_report_queue.tail), i;
+	unsigned long until = jiffies + 3600 * HZ;
+
+	/* the queue takes its size in reports from the kept place on */
+	damon_keep_reports(DAMON_REPORT_TYPE_USER_REPORT, pos, ULONG_MAX,
+			until);
+	for (i = 0; i < damon_report_queue.size; i++)
+		KUNIT_EXPECT_EQ(test, damon_submit_report(&report), 0);
+	KUNIT_EXPECT_EQ(test, damon_submit_report(&report), -ENOSPC);
+
+	/* a report of another type is not refused, and takes a place */
+	KUNIT_EXPECT_EQ(test, damon_submit_report(&other), 0);
+	KUNIT_EXPECT_EQ(test, damon_submit_report(&report), -ENOSPC);
+
+	/* there is room again once the scheme collected reports */
+	damon_keep_reports(DAMON_REPORT_TYPE_USER_REPORT, pos + 2, ULONG_MAX,
+			until);
+	KUNIT_EXPECT_EQ(test, damon_submit_report(&report), 0);
+	KUNIT_EXPECT_EQ(test, damon_submit_report(&report), -ENOSPC);
+
+	/* room for 250 bytes: the report that uses it up may be larger */
+	pos = atomic_read(&damon_report_queue.tail);
+	damon_keep_reports(DAMON_REPORT_TYPE_USER_REPORT, pos, 250, until);
+	for (i = 0; i < 3; i++)
+		KUNIT_EXPECT_EQ(test, damon_submit_report(&report), 0);
+	KUNIT_EXPECT_EQ(test, damon_submit_report(&report), -ENOSPC);
+	KUNIT_EXPECT_EQ(test, damon_submit_report(&other), 0);
+
+	/* nothing is refused once the scheme is overdue */
+	damon_keep_reports(DAMON_REPORT_TYPE_USER_REPORT, pos, 0, jiffies);
+	KUNIT_EXPECT_EQ(test, damon_submit_report(&report), 0);
+
+	damon_keep_reports(DAMON_REPORT_TYPE_NONE, 0, 0, jiffies);
+
+	/* a report says how often, or it is not one */
+	report.count = 0;
+	KUNIT_EXPECT_EQ(test, damon_submit_report(&report), -EINVAL);
+}
+
+/* What kdamond does for the reports before it applies @s */
+static void damos_test_collect_keep(struct damon_ctx *ctx, struct damos *s)
+{
+	damos_collect_reports(s);
+	damos_keep_reports(ctx, s);
+}
+
+/*
+ * While a DAMOS_FILTER_TYPE_REPORT_MADE filter keeps as much memory as the
+ * quota of its scheme takes within the window of the filter, reports of its
+ * type are refused, however few address ranges that memory is in.
+ */
+static void damos_test_reports_refuse(struct kunit *test)
+{
+	struct damon_report report = {
+		.type = DAMON_REPORT_TYPE_HW_HOT,
+		.addr_range = {.start = 1000, .end = 1100},
+		.count = 1,
+	};
+	struct damos_filter src = {
+		.type = DAMOS_FILTER_TYPE_REPORT_MADE,
+		.matching = true,
+		.allow = true,
+	};
+	struct damon_ctx *ctx;
+	struct damos_filter *f;
+	struct damos s = {0};
+	unsigned int i;
+
+	ctx = damon_new_ctx();
+	if (!ctx)
+		kunit_skip(test, "context alloc fail");
+	f = damos_test_new_report_filter();
+	if (!f) {
+		damon_destroy_ctx(ctx);
+		kunit_skip(test, "filter alloc fail");
+	}
+	ctx->min_region_sz = 1;
+	INIT_LIST_HEAD(&s.core_filters);
+	INIT_LIST_HEAD(&s.quota.goals);
+	list_add_tail(&f->list, &s.core_filters);
+	f->reports[0] = (struct damos_filter_report){
+		.ar = {.start = 100, .end = 300}, .time = jiffies,
+		.count = 1 };
+	f->nr_reports = 1;
+
+	/* one address range of what the quota takes */
+	s.quota.sz = 200;
+	s.quota.esz = 200;
+	s.quota.reset_interval = 1000;
+	damos_test_collect_keep(ctx, &s);
+	KUNIT_EXPECT_EQ(test, f->nr_reports, 1);
+	KUNIT_EXPECT_EQ(test, damon_submit_report(&report), -ENOSPC);
+
+	/* a byte less: one report, of any size, is taken */
+	f->reports[0].ar.end = 299;
+	damos_test_collect_keep(ctx, &s);
+	KUNIT_EXPECT_EQ(test, damon_submit_report(&report), 0);
+	report.addr_range.start += 100;
+	report.addr_range.end += 100;
+	KUNIT_EXPECT_EQ(test, damon_submit_report(&report), -ENOSPC);
+
+	/* the quota takes three times as much in a window of three seconds */
+	f->report_window = 3000;
+	damos_test_collect_keep(ctx, &s);
+	KUNIT_EXPECT_EQ(test, atomic_long_read(&damon_report_queue.keep_room),
+			301);
+	/* which is not how long the queue goes by what it was told */
+	KUNIT_EXPECT_TRUE(test, time_before(damon_report_queue.keep_until,
+				jiffies + 3 * HZ));
+	KUNIT_EXPECT_EQ(test, damon_submit_report(&report), 0);
+	report.addr_range.start += 100;
+	report.addr_range.end += 100;
+	f->report_window = 1000;
+	damos_test_collect_keep(ctx, &s);
+	KUNIT_EXPECT_EQ(test, f->nr_reports, 3);
+	KUNIT_EXPECT_EQ(test, damon_submit_report(&report), -ENOSPC);
+
+	/* nothing is refused once what is kept is older than the window */
+	for (i = 0; i < f->nr_reports; i++)
+		f->reports[i].time -= msecs_to_jiffies(1100);
+	damos_test_collect_keep(ctx, &s);
+	KUNIT_EXPECT_EQ(test, f->nr_reports, 0);
+	KUNIT_EXPECT_EQ(test, damon_submit_report(&report), 0);
+
+	/* nor without a quota */
+	s.quota = (struct damos_quota){};
+	INIT_LIST_HEAD(&s.quota.goals);
+	damos_test_collect_keep(ctx, &s);
+	KUNIT_EXPECT_EQ(test, atomic_long_read(&damon_report_queue.keep_room),
+			LONG_MAX);
+	KUNIT_EXPECT_EQ(test, damon_submit_report(&report), 0);
+
+	/* a filter that is committed with the same type of reports keeps its */
+	f->reports[0] = (struct damos_filter_report){
+		.ar = {.start = 100, .end = 300}, .time = jiffies,
+		.count = 1 };
+	f->nr_reports = 1;
+	damos_test_collect_keep(ctx, &s);
+	i = f->nr_reports;
+	KUNIT_EXPECT_NE(test, i, 0);
+	src.report_type = f->report_type;
+	src.report_window = 2000;
+	KUNIT_EXPECT_EQ(test, damos_commit_filter(f, &src), 0);
+	KUNIT_EXPECT_EQ(test, f->report_window, 2000);
+	KUNIT_EXPECT_EQ(test, f->nr_reports, i);
+	KUNIT_EXPECT_EQ(test, damon_report_queue.keep_type, f->report_type);
+
+	/* and starts anew with another, and the queue forgets the old one */
+	src.report_type = DAMON_REPORT_TYPE_USER_REPORT;
+	KUNIT_EXPECT_EQ(test, damos_commit_filter(f, &src), 0);
+	KUNIT_EXPECT_EQ(test, f->report_type, DAMON_REPORT_TYPE_USER_REPORT);
+	KUNIT_EXPECT_EQ(test, f->nr_reports, 0);
+	KUNIT_EXPECT_EQ(test, f->report_pos, 0);
+	KUNIT_EXPECT_EQ(test, damon_report_queue.keep_type,
+			DAMON_REPORT_TYPE_NONE);
+
+	/* the queue forgets what it was told when the filter goes */
+	damos_test_collect_keep(ctx, &s);
+	KUNIT_EXPECT_EQ(test, damon_report_queue.keep_type, f->report_type);
+	damos_destroy_filter(f);
+	KUNIT_EXPECT_EQ(test, damon_report_queue.keep_type,
+			DAMON_REPORT_TYPE_NONE);
+	damon_destroy_ctx(ctx);
+}
+
+static int damos_test_ops_score(struct damon_ctx *c, struct damon_region *r,
+		struct damos *s)
+{
+	return 42;
+}
+
+/*
+ * The count of the reports for an address range is the count of the regions
+ * a DAMOS_FILTER_TYPE_REPORT_MADE filter finds there, and it gives the
+ * regions their score.
+ */
+static void damos_test_filter_report_score(struct kunit *test)
+{
+	struct damon_report report = {
+		.type = DAMON_REPORT_TYPE_HW_HOT,
+		.addr_range = { .start = 110, .end = 120 },
+		.count = 3,
+	};
+	struct damon_target *t;
+	struct damon_region *r;
+	struct damos_filter *f;
+	struct damon_ctx *ctx;
+	struct damos s = {0};
+
+	f = damos_test_report_scheme(test, &ctx, &t, &s, 100, 200);
+	r = damon_first_region(t);
+	ctx->ops.get_scheme_score = damos_test_ops_score;
+	s.core_filters_default_reject = true;
+
+	/* what is not reported has no count */
+	KUNIT_ASSERT_EQ(test, damon_submit_report(&report), 0);
+	damos_collect_reports(&s);
+	KUNIT_EXPECT_TRUE(test, damos_core_filter_out(ctx, t, r, &s));
+	KUNIT_EXPECT_EQ(test, r->ar.end, 110);
+	KUNIT_EXPECT_EQ(test, s.report_count, 0);
+
+	/* what is has the count of the report: one level per power of two */
+	r = damon_next_region(r);
+	KUNIT_EXPECT_FALSE(test, damos_core_filter_out(ctx, t, r, &s));
+	KUNIT_EXPECT_EQ(test, r->ar.end, 120);
+	KUNIT_EXPECT_EQ(test, s.report_count, 3);
+	KUNIT_EXPECT_EQ(test, damos_region_score(ctx, r, &s),
+			2 * DAMOS_MAX_SCORE / 32);
+
+	/* a second report for it, before the scheme was applied to it */
+	report.count = 4;
+	KUNIT_ASSERT_EQ(test, damon_submit_report(&report), 0);
+	damos_collect_reports(&s);
+	KUNIT_EXPECT_FALSE(test, damos_core_filter_out(ctx, t, r, &s));
+	KUNIT_EXPECT_EQ(test, s.report_count, 7);
+	KUNIT_EXPECT_EQ(test, damos_region_score(ctx, r, &s),
+			3 * DAMOS_MAX_SCORE / 32);
+
+	/* a report for what was dropped as too old starts over */
+	f->reports[0].time -= msecs_to_jiffies(1100);
+	report.count = 9;
+	KUNIT_ASSERT_EQ(test, damon_submit_report(&report), 0);
+	damos_collect_reports(&s);
+	KUNIT_EXPECT_FALSE(test, damos_core_filter_out(ctx, t, r, &s));
+	KUNIT_EXPECT_EQ(test, s.report_count, 9);
+
+	/* a region that another filter allowed has the score of the ops */
+	f->type = DAMOS_FILTER_TYPE_ADDR;
+	f->addr_range = (struct damon_addr_range){ .start = 0, .end = 1000 };
+	KUNIT_EXPECT_FALSE(test, damos_core_filter_out(ctx, t, r, &s));
+	KUNIT_EXPECT_EQ(test, s.report_count, 0);
+	KUNIT_EXPECT_EQ(test, damos_region_score(ctx, r, &s), 42);
+
+	damos_destroy_filter(f);
+	damon_destroy_ctx(ctx);
+}
+
+/*
+ * Under a quota a scheme with a DAMOS_FILTER_TYPE_REPORT_MADE filter takes
+ * the address ranges with the highest counts.  The filter keeps the others.
+ */
+static void damos_test_reports_count(struct kunit *test)
+{
+	struct damon_report reports[] = {
+		{ .type = DAMON_REPORT_TYPE_HW_HOT,
+		  .addr_range = { .start = 10, .end = 60 }, .count = 2 },
+		{ .type = DAMON_REPORT_TYPE_HW_HOT,
+		  .addr_range = { .start = 100, .end = 200 }, .count = 16 },
+		{ .type = DAMON_REPORT_TYPE_HW_HOT,
+		  .addr_range = { .start = 300, .end = 400 }, .count = 2 },
+	};
+	struct damon_target *t;
+	struct damon_region *r;
+	struct damos_filter *f;
+	struct damon_ctx *ctx;
+	struct damos s = {0};
+	int i;
+
+	f = damos_test_report_scheme(test, &ctx, &t, &s, 0, 1000);
+	ctx->ops.get_scheme_score = damos_test_ops_score;
+	ctx->regions_score_histogram = kunit_kmalloc_array(test,
+			DAMOS_MAX_SCORE + 1,
+			sizeof(*ctx->regions_score_histogram), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, ctx->regions_score_histogram);
+	s.core_filters_default_reject = true;
+	s.pattern.max_sz_region = ULONG_MAX;
+	s.pattern.max_nr_accesses = UINT_MAX;
+	s.pattern.max_age_region = UINT_MAX;
+	s.quota.sz = 100;
+	s.quota.reset_interval = 1000;
+
+	/* the quota takes 100 bytes: the 100 with a count of 16 */
+	for (i = 0; i < ARRAY_SIZE(reports); i++)
+		KUNIT_ASSERT_EQ(test, damon_submit_report(&reports[i]), 0);
+	damos_collect_reports(&s);
+	damos_adjust_quota(ctx, &s);
+	KUNIT_EXPECT_EQ(test, s.quota.min_score, 5 * DAMOS_MAX_SCORE / 32);
+	damon_for_each_region(r, t)
+		KUNIT_EXPECT_EQ(test, damos_valid_target(ctx, r, &s, t),
+				r->ar.start == 100);
+
+	/* applied to those: what was held back is kept */
+	damon_for_each_region(r, t) {
+		if (r->ar.start == 100)
+			damos_reports_offered(&s, r);
+	}
+	damos_collect_reports(&s);
+	KUNIT_ASSERT_EQ(test, f->nr_reports, 2);
+	KUNIT_EXPECT_EQ(test, f->reports[0].ar.start, 10);
+	KUNIT_EXPECT_EQ(test, f->reports[1].ar.start, 300);
+
+	ctx->regions_score_histogram = NULL;
+	damos_destroy_filter(f);
+	damon_destroy_ctx(ctx);
+}
+
 static void damon_test_set_filters_default_reject(struct kunit *test)
 {
 	struct damos scheme;
@@ -2572,6 +3168,13 @@ static struct kunit_case damon_test_cases[] = {
 	KUNIT_CASE(damos_test_age_ms_filter_is_core),
 	KUNIT_CASE(damos_test_age_ms_filter_interval_changes),
 	KUNIT_CASE(damos_test_filter_out),
+	KUNIT_CASE(damos_test_filter_report_made),
+	KUNIT_CASE(damos_test_filter_overlay_reports),
+	KUNIT_CASE(damos_test_reports_offered),
+	KUNIT_CASE(damon_test_keep_reports),
+	KUNIT_CASE(damos_test_reports_refuse),
+	KUNIT_CASE(damos_test_filter_report_score),
+	KUNIT_CASE(damos_test_reports_count),
 	KUNIT_CASE(damos_test_apply_scheme_quota_sz),
 	KUNIT_CASE(damon_test_feed_loop_next_input),
 	KUNIT_CASE(damon_test_set_filters_default_reject),

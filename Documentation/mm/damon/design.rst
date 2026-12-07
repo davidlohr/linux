@@ -370,10 +370,33 @@ report such information to DAMON.
 DAMON provides the kernel API for submitting a report of data attribute
 information to DAMON.  A report describes what type of the report is,
 representing the reporting data attribute type.  A report also describes the
-address range of the memory that the report is made for.  Depending on the
-report type, the report can have additional information.  The report is saved
-in DAMON's internal queue.  The queue is automatically managed by DAMON with
-its best effort.
+address range of the memory that the report is made for, and how many times
+its producer observed there what the report is for.  A producer that only
+knows that it did, as the producers of the user interface do, sets that count
+to 1.  Depending on the report type, the report can have additional
+information.  The report is saved in DAMON's internal queue.  The queue is
+automatically managed by DAMON with its best effort.  It keeps the latest
+reports: a new report overwrites the oldest one.
+
+The exception is a report of a type that a :ref:`scheme <damon_design_damos>`
+with a ``report_made`` :ref:`filter <damon_design_damos_filters>` uses.  Such a
+report is refused, with ``-ENOSPC`` from the kernel API and from the user
+interface, rather than written over a place of the queue that the filter did
+not pass yet.  Reports of any type take places, so a report can be refused
+while none of its type waits there.  It is also refused while the filter keeps
+as much reported memory as the :ref:`quota <damon_design_damos_quotas>` of the
+scheme lets it take within the time window of the filter: the scheme would not
+get to more before it is older than the window, and dropped.  The report that
+fills the room is accepted even if it is larger than what was left.  A producer
+can keep a refused report and submit it later, and is thereby slowed down to
+what the scheme takes, which the quota of the scheme bounds.  What the producer
+cannot keep meanwhile is lost unless its source reports it again.  Reports of
+other types are not refused, and may overwrite what the filter did not collect.
+Nothing is refused once the scheme was not applied for two of its apply
+intervals and a second, for one because it was removed.  If more than one
+scheme has such a filter, the one that was applied last decides what is not
+overwritten and whether reports are refused.  A probe with a filter of the same
+report type sees no new report while they are refused.
 
 DAMON provides the user :ref:`ABI <damon_usage_sysfs_reports_producers>` for
 configuring report producers.  Each producer is configured for a specific
@@ -699,6 +722,18 @@ information to the underlying mechanism.  Nevertheless, how and even whether
 the weight will be respected are up to the underlying prioritization mechanism
 implementation.
 
+A region that a ``report_made`` :ref:`filter <damon_design_damos_filters>`
+found reported is prioritized by the DAMON core instead, by the count of the
+reports for it: the higher the power of two the count has reached, the higher
+the priority.  The weights do not apply to such a region.  Its priority and
+that of a region that was not reported, which the operations set calculates,
+are on different scales, so a scheme should not mix the two.  The scheme
+chooses among the reported memory that the filter keeps, and all of that counts
+as kept when reports are refused.  That is what the quota takes within the
+window of the filter, so the window has to be longer than the reset interval of
+the quota for the counts to make a difference, and the longer it is, the more
+there is to choose from.
+
 To know how user-space can set the prioritization weights via :ref:`DAMON sysfs
 interface <sysfs_interface>`, refer to :ref:`weights <sysfs_quotas>` part of
 the documentation.
@@ -891,6 +926,36 @@ Below ``type`` of filters are currently supported.
     - age_ms
         - Matces to monitoring regions having a given range of :ref:`age
           <damon_design_age_tracking>` value in milliseconds.
+    - report_made
+        - Applied to address ranges that a :ref:`report
+          <damon_design_attr_reporting>` of a given type was submitted for
+          within a given time window.  Regions are split at the boundaries of
+          the reports, so the action can be applied to the reported memory
+          only, regardless of the monitoring results.  A reported address range
+          matches until the action was tried on it, whether or not that
+          succeeded, or until no report covered it for the window: a scheme that
+          is new, or was not applied for a while because its
+          :ref:`watermarks <damon_design_damos_watermarks>` had it
+          deactivated, starts with the reports of the last window.  The
+          window is ten seconds unless set.  While the :ref:`quota
+          <damon_design_damos_quotas>` of the scheme is full, the reported
+          address ranges that the scheme was not applied to yet are so kept
+          for when the quota has room.  So are those that the
+          :ref:`prioritization <damon_design_damos_quotas_prioritization>`
+          under the quota holds back, which goes by the counts of the reports:
+          the counts of the reports for an address range are added up for as
+          long as it is kept, so memory that is reported again and again before
+          the scheme gets to it rises in priority.  The filter matches every
+          reported address range whatever its count: DAMON has no threshold for
+          the count, which only decides what a quota that cannot take all that
+          was reported takes first.  A reported address range that the scheme
+          passes over before it tries the action, for the access pattern or for
+          another filter that the core layer handles, also stays until the
+          window ends.  Memory that a filter of the operations layer rejects
+          counts as tried, so its reported address range is forgotten.  The
+          address ranges of the reports are compared with those of the regions
+          as they are, so this is for the ``paddr`` operations set, with
+          reports of physical memory in the address unit of the context.
 - Operations layer handled, supported by only ``paddr`` operations set.
     - anon
         - Applied to pages that contain data that are not stored in files.

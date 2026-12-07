@@ -102,7 +102,7 @@ comma (",").
     │ │ │ │ │ │ │ │ │  current_value,nid,path
     │ │ │ │ │ │ │ :ref:`watermarks <sysfs_watermarks>`/metric,interval_us,high,mid,low
     │ │ │ │ │ │ │ :ref:`{core_,ops_,}filters <sysfs_filters>`/nr_filters
-    │ │ │ │ │ │ │ │ 0/type,matching,allow,memcg_path,addr_start,addr_end,damon_target_idx,min,max
+    │ │ │ │ │ │ │ │ 0/type,matching,allow,memcg_path,addr_start,addr_end,damon_target_idx,min,max,filter_report_type,report_window_ms
     │ │ │ │ │ │ │ :ref:`dests <damon_sysfs_dests>`/nr_dests
     │ │ │ │ │ │ │ │ 0/id,weight
     │ │ │ │ │ │ │ :ref:`stats <sysfs_schemes_stats>`/nr_tried,sz_tried,
@@ -560,9 +560,10 @@ number (``N``) to the file creates the number of child directories named ``0``
 to ``N-1``.  Each directory represents each filter.  The filters are evaluated
 in the numeric order.
 
-Each filter directory contains nine files, namely ``type``, ``matching``,
-``allow``, ``memcg_path``, ``addr_start``, ``addr_end``, ``min``, ``max``
-and ``damon_target_idx``.  To ``type`` file, you can write the type of the
+Each filter directory contains eleven files, namely ``type``, ``matching``,
+``allow``, ``memcg_path``, ``addr_start``, ``addr_end``, ``min``, ``max``,
+``damon_target_idx``, ``filter_report_type`` and ``report_window_ms``.  To
+``type`` file, you can write the type of the
 filter.  Refer to :ref:`the design doc <damon_design_damos_filters>` for
 available type names, their meaning and on what layer those are handled.
 
@@ -572,6 +573,11 @@ respectively.
 
 For ``age_ms`` type, you can specify the minimum and maximum age in
 milliseconds for the filter to ``min`` and ``max`` files, respectively.
+
+For ``report_made`` type, you can specify the :ref:`type of the reports
+<damon_design_attr_reporting>` for the filter by writing the type name to
+``filter_report_type`` file, and how long a report is of interest after it was
+made by writing the time in milliseconds to ``report_window_ms`` file.
 
 For ``memcg`` type, you can specify the memory cgroup of the interest by
 writing the path of the memory cgroup from the cgroups mount point to

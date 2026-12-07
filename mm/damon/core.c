@@ -2382,13 +2382,18 @@ int damon_submit_report(struct damon_report *report)
 	if (lock_old_val)
 		return -EBUSY;
 
-	tail = atomic_fetch_inc(&queue->tail) % queue->size;
-	dst_report = &queue->reports[tail];
+	tail = atomic_read(&queue->tail);
+	dst_report = &queue->reports[tail % queue->size];
 	raw_write_seqcount_begin(&dst_report->seq);
 	dst_report->type = report->type;
 	dst_report->addr_range = report->addr_range;
 	dst_report->jiffies = report->jiffies;
 	raw_write_seqcount_end(&dst_report->seq);
+	/*
+	 * Only now is the report at its place: a reader that goes by places
+	 * must not find the place before the report is in its slot.
+	 */
+	atomic_inc(&queue->tail);
 	/* cmpxchg is known to be faster than xchg */
 	atomic_cmpxchg(&queue->lock, 1, 0);
 	return 0;

@@ -19,6 +19,8 @@
 #define DAMON_MAX_PROBES	(4)
 /* Max priority score for DAMON-based operation schemes */
 #define DAMOS_MAX_SCORE		(99)
+/* Default &damos_filter->report_window, in milliseconds */
+#define DAMOS_REPORT_WINDOW_MS	(10000)
 
 /**
  * struct damon_addr_range - Represents an address region of [@start, @end).
@@ -389,6 +391,19 @@ struct damos_stat {
 };
 
 /**
+ * enum damon_report_type - Type of &struct damon_report.
+ *
+ * @DAMON_REPORT_TYPE_NONE:		Not a real report.
+ * @DAMON_REPORT_TYPE_USER_REPORT:	User-generated report.
+ * @DAMON_REPORT_TYPE_HW_HOT:		Hardware found the memory hot.
+ */
+enum damon_report_type {
+	DAMON_REPORT_TYPE_NONE,
+	DAMON_REPORT_TYPE_USER_REPORT,
+	DAMON_REPORT_TYPE_HW_HOT,
+};
+
+/**
  * enum damos_filter_type - Type of memory for &struct damos_filter
  * @DAMOS_FILTER_TYPE_ANON:	Anonymous pages.
  * @DAMOS_FILTER_TYPE_ACTIVE:	Active pages.
@@ -400,15 +415,28 @@ struct damos_stat {
  * @DAMOS_FILTER_TYPE_TARGET:	Data Access Monitoring target.
  * @DAMOS_FILTER_TYPE_PROBE_HITS_WSUM:	probe_hits weighted sum range.
  * @DAMOS_FILTER_TYPE_AGE_MS:	Region age range in milliseconds.
+ * @DAMOS_FILTER_TYPE_REPORT_MADE:	Address ranges that a report was
+ *					submitted for lately.
  *
  * All types except &DAMOS_FILTER_TYPE_ADDR, &DAMOS_FILTER_TYPE_TARGET,
- * &DAMOS_FILTER_TYPE_PROBE_HITS_WSUM and &DAMOS_FILTER_TYPE_AGE_MS are handled
- * by the underlying &struct damon_operations as a part of scheme action
- * trying, and therefore accounted as 'tried'.  In contrast,
- * &DAMOS_FILTER_TYPE_ADDR, &DAMOS_FILTER_TYPE_TARGET,
- * &DAMOS_FILTER_TYPE_PROBE_HITS_WSUM and &DAMOS_FILTER_TYPE_AGE_MS filters are
+ * &DAMOS_FILTER_TYPE_PROBE_HITS_WSUM, &DAMOS_FILTER_TYPE_AGE_MS and
+ * &DAMOS_FILTER_TYPE_REPORT_MADE are handled by the underlying &struct
+ * damon_operations as a part of scheme action trying, and therefore accounted
+ * as 'tried'.  In contrast, &DAMOS_FILTER_TYPE_ADDR,
+ * &DAMOS_FILTER_TYPE_TARGET, &DAMOS_FILTER_TYPE_PROBE_HITS_WSUM,
+ * &DAMOS_FILTER_TYPE_AGE_MS and &DAMOS_FILTER_TYPE_REPORT_MADE filters are
  * handled by the core layer before trying of the action, and therefore not
  * accounted as 'tried'.
+ *
+ * Like &DAMOS_FILTER_TYPE_ADDR, &DAMOS_FILTER_TYPE_REPORT_MADE splits a region
+ * that only partly matches, here at the boundaries of the reports, so the
+ * action is applied to the reported address ranges only.  The address ranges
+ * of the reports are compared with those of the regions as they are, as the
+ * report probe filter of the physical address space operations set does: the
+ * filter is for contexts of that operations set, and a producer reports in
+ * the address unit of the context.  A reported address range matches until
+ * the action was tried on it or no report covered it for
+ * &damos_filter->report_window.
  *
  * Support for the operations-handled filters depends on the running
  * &struct damon_operations.
@@ -424,6 +452,7 @@ enum damos_filter_type {
 	DAMOS_FILTER_TYPE_TARGET,
 	DAMOS_FILTER_TYPE_PROBE_HITS_WSUM,
 	DAMOS_FILTER_TYPE_AGE_MS,
+	DAMOS_FILTER_TYPE_REPORT_MADE,
 };
 
 /**
@@ -439,6 +468,10 @@ enum damos_filter_type {
  * @sz_range:	Size range if @type is DAMOS_FILTER_TYPE_HUGEPAGE_SIZE.
  * @range_min:	Minimum value of range arguments.
  * @range_max:	Maximum value of range arguments.
+ * @report_type:	Type of the reports if @type is
+ *		DAMOS_FILTER_TYPE_REPORT_MADE.
+ * @report_window:	How long a report is of interest after it was made, in
+ *		milliseconds, if @type is DAMOS_FILTER_TYPE_REPORT_MADE.
  *
  * Before applying the &damos->action to a memory region, DAMOS checks if each
  * byte of the region matches to this given condition and avoid applying the
@@ -459,8 +492,21 @@ struct damos_filter {
 			unsigned long range_min;
 			unsigned long range_max;
 		};
+		struct {
+			enum damon_report_type report_type;
+			unsigned int report_window;
+		};
 	};
 /* private: */
+	/*
+	 * DAMOS_FILTER_TYPE_REPORT_MADE: the place in the report queue of the
+	 * first report not collected yet, and the address ranges of those that
+	 * were, sorted and disjoint.  An address range is dropped when the
+	 * action was tried on it or no report covered it for the window.
+	 */
+	unsigned int report_pos;
+	struct damos_filter_report *reports;
+	unsigned int nr_reports;
 	/* List head for siblings. */
 	struct list_head list;
 };
@@ -756,19 +802,6 @@ struct damon_intervals_goal {
 	unsigned long aggrs;
 	unsigned long min_sample_us;
 	unsigned long max_sample_us;
-};
-
-/**
- * enum damon_report_type - Type of &struct damon_report.
- *
- * @DAMON_REPORT_TYPE_NONE:		Not a real report.
- * @DAMON_REPORT_TYPE_USER_REPORT:	User-generated report.
- * @DAMON_REPORT_TYPE_HW_HOT:		Hardware found the memory hot.
- */
-enum damon_report_type {
-	DAMON_REPORT_TYPE_NONE,
-	DAMON_REPORT_TYPE_USER_REPORT,
-	DAMON_REPORT_TYPE_HW_HOT,
 };
 
 /**

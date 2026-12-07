@@ -16,6 +16,7 @@
 #include <linux/psi.h>
 #include <linux/sched.h>
 #include <linux/slab.h>
+#include <linux/sort.h>
 #include <linux/string.h>
 
 /* for damon_get_folio() used by node eligible memory metrics */
@@ -644,6 +645,9 @@ struct damos_filter *damos_new_filter(enum damos_filter_type type,
 	filter->type = type;
 	filter->matching = matching;
 	filter->allow = allow;
+	filter->report_pos = 0;
+	filter->nr_reports = 0;
+	filter->reports = NULL;
 	INIT_LIST_HEAD(&filter->list);
 	return filter;
 }
@@ -662,6 +666,7 @@ bool damos_filter_for_ops(enum damos_filter_type type)
 	case DAMOS_FILTER_TYPE_TARGET:
 	case DAMOS_FILTER_TYPE_PROBE_HITS_WSUM:
 	case DAMOS_FILTER_TYPE_AGE_MS:
+	case DAMOS_FILTER_TYPE_REPORT_MADE:
 		return false;
 	default:
 		break;
@@ -684,6 +689,7 @@ static void damos_del_filter(struct damos_filter *f)
 
 static void damos_free_filter(struct damos_filter *f)
 {
+	kvfree(f->reports);
 	kfree(f);
 }
 
@@ -1346,6 +1352,12 @@ static int damos_commit_filter_arg(
 		dst->range_min = src->range_min;
 		dst->range_max = src->range_max;
 		break;
+	case DAMOS_FILTER_TYPE_REPORT_MADE:
+		if (!src->report_window)
+			return -EINVAL;
+		dst->report_type = src->report_type;
+		dst->report_window = src->report_window;
+		break;
 	default:
 		break;
 	}
@@ -1355,6 +1367,16 @@ static int damos_commit_filter_arg(
 static int damos_commit_filter(
 		struct damos_filter *dst, struct damos_filter *src)
 {
+	/*
+	 * A filter that is to go by reports of another type, or by none, has
+	 * address ranges of the reports it went by so far: it starts anew
+	 */
+	if (dst->type != src->type ||
+			(src->type == DAMOS_FILTER_TYPE_REPORT_MADE &&
+			 dst->report_type != src->report_type)) {
+		dst->report_pos = 0;
+		dst->nr_reports = 0;
+	}
 	dst->type = src->type;
 	dst->matching = src->matching;
 	dst->allow = src->allow;
@@ -2451,6 +2473,54 @@ bool damon_report_exist(enum damon_report_type report_type,
 	return found;
 }
 
+/* An address range that a DAMOS_FILTER_TYPE_REPORT_MADE filter collected */
+struct damos_filter_report {
+	struct damon_addr_range ar;
+	unsigned long time;	/* jiffies of the last report that covers it */
+};
+
+static int damos_filter_report_cmp(const void *a, const void *b)
+{
+	const struct damos_filter_report *ra = a, *rb = b;
+
+	if (ra->ar.start != rb->ar.start)
+		return ra->ar.start < rb->ar.start ? -1 : 1;
+	return ra->ar.end < rb->ar.end ? -1 : ra->ar.end > rb->ar.end;
+}
+
+/*
+ * Copy up to @nr_max reports of @report_type made within @window jiffies to
+ * @reports, from the place @pos in the queue on, and advance @pos.  A report
+ * that is being written ends the copy.  Returns the number of reports copied.
+ */
+static unsigned int damon_copy_reports(enum damon_report_type report_type,
+		unsigned long window, unsigned int *pos,
+		struct damos_filter_report *reports, unsigned int nr_max)
+{
+	struct damon_report_queue *queue = &damon_report_queue;
+	unsigned int tail = atomic_read(&queue->tail), seq, nr = 0;
+	struct damos_filter_report copy;
+	enum damon_report_type type;
+	struct damon_report *report;
+
+	if (tail - *pos > queue->size)
+		*pos = tail - queue->size;
+	for (; *pos != tail && nr < nr_max; (*pos)++) {
+		report = &queue->reports[*pos % queue->size];
+		if (!raw_seqcount_try_begin(&report->seq, seq))
+			break;
+		type = report->type;
+		copy.ar = report->addr_range;
+		copy.time = report->jiffies;
+		if (read_seqcount_retry(&report->seq, seq))
+			break;
+		if (type == report_type && copy.ar.start < copy.ar.end &&
+				!time_after(jiffies, copy.time + window))
+			reports[nr++] = copy;
+	}
+	return nr;
+}
+
 /*
  * Reset the aggregated monitoring results ('nr_accesses' of each region).
  */
@@ -2676,12 +2746,205 @@ static void damos_update_stat(struct damos *s,
 	s->stat.sz_ops_filter_passed += sz_ops_filter_passed;
 }
 
+/*
+ * Returns if the start of @r is in [@start, @end).  If only a part of @r is
+ * in it, @r is split so that the answer holds for the whole of what stays @r.
+ * The caller sees the rest as the next region.
+ */
+static bool damos_filter_match_range(struct damon_ctx *ctx,
+		struct damon_target *t, struct damon_region *r,
+		unsigned long start, unsigned long end, int *err)
+{
+	/* inside the range */
+	if (start <= r->ar.start && r->ar.end <= end)
+		return true;
+	/* outside of the range */
+	if (r->ar.end <= start || end <= r->ar.start)
+		return false;
+	/* start before the range and overlap */
+	if (r->ar.start < start) {
+		*err = damon_split_region_at(ctx, t, r, start - r->ar.start);
+		return false;
+	}
+	/* start inside the range */
+	*err = damon_split_region_at(ctx, t, r, end - r->ar.start);
+	return true;
+}
+
+/*
+ * Make the @nr address ranges of @reports, which are sorted, disjoint.  Where
+ * two overlap, what both cover becomes an address range of its own, with the
+ * time of the later report.  Address ranges that only touch stay apart: each
+ * has its own time.  Without room in @nr_max for one more, two that overlap
+ * become one.
+ *
+ * Returns the number of address ranges.
+ */
+static unsigned int damos_filter_overlay_reports(
+		struct damos_filter_report *reports, unsigned int nr,
+		unsigned int nr_max)
+{
+	struct damos_filter_report *a = reports, *b, *end;
+
+	for (end = reports + nr; a + 1 < end; end = reports + nr) {
+		b = a + 1;
+		if (a->ar.end <= b->ar.start) {
+			a++;
+			continue;
+		}
+		if (a->ar.start < b->ar.start && nr < nr_max) {
+			/* the start of a, which b does not cover */
+			memmove(b, a, (end - a) * sizeof(*a));
+			nr++;
+			a->ar.end = b[1].ar.start;
+			b->ar.start = a->ar.end;
+			a++;
+			continue;
+		}
+		if (a->ar.start == b->ar.start && a->ar.end > b->ar.end)
+			swap(*a, *b);
+		if (time_after(b->time, a->time))
+			a->time = b->time;
+		if (a->ar.start < b->ar.start)
+			a->ar.end = max(a->ar.end, b->ar.end);
+		if (a->ar.end >= b->ar.end) {
+			memmove(b, b + 1, (end - b - 1) * sizeof(*b));
+			nr--;
+			continue;
+		}
+		/* the end of b, which a does not cover, to its sorted place */
+		b->ar.start = a->ar.end;
+		for (; b + 1 < end && damos_filter_report_cmp(b, b + 1) > 0; b++)
+			swap(b[0], b[1]);
+	}
+	return nr;
+}
+
+/*
+ * Add the reports made since the last time to the address ranges @filter has,
+ * sorted and disjoint, and drop those the action was applied to or that no
+ * report covered for the window.
+ */
+static void damos_filter_collect_reports(struct damos_filter *filter)
+{
+	unsigned long window = msecs_to_jiffies(filter->report_window);
+	unsigned int nr_max = 2 * damon_report_queue.size, nr = 0, nr_kept, i;
+	struct damos_filter_report *reports = filter->reports;
+
+	if (!reports) {
+		reports = kvmalloc_array(nr_max, sizeof(*reports), GFP_KERNEL);
+		if (!reports)
+			return;
+		filter->reports = reports;
+	}
+	for (i = 0; i < filter->nr_reports; i++) {
+		if (reports[i].ar.start < reports[i].ar.end &&
+				!time_after(jiffies, reports[i].time + window))
+			reports[nr++] = reports[i];
+	}
+	nr_kept = nr;
+	/*
+	 * Half of the room is left for the address ranges that overlaps make.
+	 * A report that covers many of them makes more than that, and what
+	 * finds no room is merged.
+	 */
+	if (nr < nr_max)
+		nr += damon_copy_reports(filter->report_type, window,
+				&filter->report_pos, &reports[nr],
+				(nr_max - nr) / 2);
+	if (nr != nr_kept) {
+		sort(reports, nr, sizeof(*reports), damos_filter_report_cmp,
+				NULL);
+		nr = damos_filter_overlay_reports(reports, nr, nr_max);
+	}
+	filter->nr_reports = nr;
+}
+
+/*
+ * Returns the first of the address ranges @filter collected that ends after
+ * @addr, which is the one @addr is in or else the next one, or NULL.
+ */
+static struct damos_filter_report *damos_filter_report(
+		struct damos_filter *filter, unsigned long addr)
+{
+	unsigned int start = 0, end = filter->nr_reports, mid;
+
+	while (start < end) {
+		mid = start + (end - start) / 2;
+		if (filter->reports[mid].ar.end <= addr)
+			start = mid + 1;
+		else
+			end = mid;
+	}
+	return start < filter->nr_reports ? &filter->reports[start] : NULL;
+}
+
+/*
+ * The action of @s was tried on @r: its filters forget what they collected of
+ * it.  What the action was not tried on, for the quota or because the scheme
+ * passes it over, stays until no report covered it for the window, wherever
+ * in an address range it lies.
+ */
+static void damos_reports_offered(struct damos *s, struct damon_region *r)
+{
+	unsigned int nr_max = 2 * damon_report_queue.size;
+	struct damos_filter_report *report, *end;
+	struct damos_filter *filter;
+
+	damos_for_each_core_filter(filter, s) {
+		if (filter->type != DAMOS_FILTER_TYPE_REPORT_MADE)
+			continue;
+		report = damos_filter_report(filter, r->ar.start);
+		end = filter->reports + filter->nr_reports;
+		for (; report && report < end && report->ar.start < r->ar.end;
+				report++) {
+			if (report->ar.start >= r->ar.start) {
+				report->ar.start = min(r->ar.end,
+						report->ar.end);
+				continue;
+			}
+			if (report->ar.end <= r->ar.end) {
+				report->ar.end = r->ar.start;
+				continue;
+			}
+			/*
+			 * @r is the middle of it: both sides stay, or the
+			 * later one, which the scheme has yet to get to, if
+			 * there is no room for one address range more.
+			 */
+			if (filter->nr_reports == nr_max) {
+				report->ar.start = r->ar.end;
+				break;
+			}
+			memmove(report + 2, report + 1,
+					(end - report - 1) * sizeof(*report));
+			report[1] = *report;
+			report[1].ar.start = r->ar.end;
+			report->ar.end = r->ar.start;
+			filter->nr_reports++;
+			break;
+		}
+	}
+}
+
+/* Collect the reports for the filters of @s, which is about to be applied */
+static void damos_collect_reports(struct damos *s)
+{
+	struct damos_filter *filter;
+
+	damos_for_each_core_filter(filter, s) {
+		if (filter->type == DAMOS_FILTER_TYPE_REPORT_MADE)
+			damos_filter_collect_reports(filter);
+	}
+}
+
 static bool damos_filter_match(struct damon_ctx *ctx, struct damon_target *t,
 		struct damon_region *r, struct damos_filter *filter,
 		unsigned long min_region_sz, int *err)
 {
 	bool matched = false;
 	struct damon_target *ti;
+	struct damos_filter_report *report;
 	int target_idx = 0;
 	unsigned long start, end, wsum, age_ms;
 
@@ -2698,27 +2961,15 @@ static bool damos_filter_match(struct damon_ctx *ctx, struct damon_target *t,
 	case DAMOS_FILTER_TYPE_ADDR:
 		start = ALIGN_DOWN(filter->addr_range.start, min_region_sz);
 		end = ALIGN_DOWN(filter->addr_range.end, min_region_sz);
-
-		/* inside the range */
-		if (start <= r->ar.start && r->ar.end <= end) {
-			matched = true;
+		matched = damos_filter_match_range(ctx, t, r, start, end, err);
+		break;
+	case DAMOS_FILTER_TYPE_REPORT_MADE:
+		report = damos_filter_report(filter, r->ar.start);
+		if (!report)
 			break;
-		}
-		/* outside of the range */
-		if (r->ar.end <= start || end <= r->ar.start) {
-			matched = false;
-			break;
-		}
-		/* start before the range and overlap */
-		if (r->ar.start < start) {
-			*err = damon_split_region_at(ctx, t, r,
-					start - r->ar.start);
-			matched = false;
-			break;
-		}
-		/* start inside the range */
-		*err = damon_split_region_at(ctx, t, r, end - r->ar.start);
-		matched = true;
+		start = ALIGN_DOWN(report->ar.start, min_region_sz);
+		end = ALIGN(report->ar.end, min_region_sz);
+		matched = damos_filter_match_range(ctx, t, r, start, end, err);
 		break;
 	case DAMOS_FILTER_TYPE_PROBE_HITS_WSUM:
 		wsum = damon_probe_hits_wsum(r, false, true, ctx);
@@ -2935,6 +3186,7 @@ static void damos_apply_scheme(struct damon_ctx *c, struct damon_target *t,
 				damon_nr_regions(t), do_trace);
 		sz_applied = c->ops.apply_scheme(c, t, r, s,
 				&sz_ops_filter_passed);
+		damos_reports_offered(s, r);
 		damos_walk_call_walk(c, t, r, s, sz_ops_filter_passed);
 		ktime_get_coarse_ts64(&end);
 		quota->total_charged_ns += timespec64_to_ns(&end) -
@@ -3667,6 +3919,7 @@ static noinline_for_stack void kdamond_apply_schemes(struct damon_ctx *c)
 
 		has_schemes_to_apply = true;
 
+		damos_collect_reports(s);
 		damos_adjust_quota(c, s);
 	}
 
@@ -4489,16 +4742,20 @@ static int __init damon_init(void)
 		return -ENOMEM;
 	}
 
-	damon_report_queue.size = 1000;
+	/*
+	 * A power of two, so that the places report_made filters remember
+	 * map to the same slots after the tail wrapped
+	 */
+	damon_report_queue.size = 1024;
 	damon_report_queue.reports = kmalloc_objs(*damon_report_queue.reports,
-			1000, GFP_KERNEL);
+			damon_report_queue.size, GFP_KERNEL);
 	if (!damon_report_queue.reports) {
 		pr_err("report queue alloc fail\n");
 		kmem_cache_destroy(damon_region_cache);
 		damon_region_cache = NULL;
 		return -ENOMEM;
 	}
-	for (i = 0; i < 1000; i++) {
+	for (i = 0; i < damon_report_queue.size; i++) {
 		damon_report_queue.reports[i].type = DAMON_REPORT_TYPE_NONE;
 		seqcount_init(&damon_report_queue.reports[i].seq);
 	}

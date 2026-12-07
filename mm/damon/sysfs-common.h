@@ -59,3 +59,6 @@ void damos_sysfs_update_effective_quotas(
 		struct damon_ctx *ctx);
 
 int damon_sysfs_memcg_path_to_id(char *memcg_path, u64 *id);
+
+const char *damon_sysfs_report_type_name(enum damon_report_type type);
+int damon_sysfs_report_type_of(const char *name, enum damon_report_type *type);

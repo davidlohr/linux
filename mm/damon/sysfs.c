@@ -1197,6 +1197,32 @@ damon_sysfs_report_type_names[] = {
 	},
 };
 
+/* The name of a report type, or NULL if it has none */
+const char *damon_sysfs_report_type_name(enum damon_report_type type)
+{
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(damon_sysfs_report_type_names); i++) {
+		if (damon_sysfs_report_type_names[i].type == type)
+			return damon_sysfs_report_type_names[i].name;
+	}
+	return NULL;
+}
+
+/* The report type of a name as written to a sysfs file, or -EINVAL */
+int damon_sysfs_report_type_of(const char *name, enum damon_report_type *type)
+{
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(damon_sysfs_report_type_names); i++) {
+		if (sysfs_streq(name, damon_sysfs_report_type_names[i].name)) {
+			*type = damon_sysfs_report_type_names[i].type;
+			return 0;
+		}
+	}
+	return -EINVAL;
+}
+
 static ssize_t filter_report_type_show(struct kobject *kobj,
 		struct kobj_attribute *attr, char *buf)
 {

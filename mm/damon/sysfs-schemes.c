@@ -551,6 +551,8 @@ struct damon_sysfs_scheme_filter {
 	unsigned long range_min;
 	unsigned long range_max;
 	int target_idx;
+	enum damon_report_type report_type;
+	unsigned int report_window_ms;
 };
 
 static struct damon_sysfs_scheme_filter *damon_sysfs_scheme_filter_alloc(
@@ -559,8 +561,11 @@ static struct damon_sysfs_scheme_filter *damon_sysfs_scheme_filter_alloc(
 	struct damon_sysfs_scheme_filter *filter;
 
 	filter = kzalloc_obj(struct damon_sysfs_scheme_filter);
-	if (filter)
-		filter->handle_layer = layer;
+	if (!filter)
+		return NULL;
+	filter->handle_layer = layer;
+	filter->report_type = DAMON_REPORT_TYPE_USER_REPORT;
+	filter->report_window_ms = DAMOS_REPORT_WINDOW_MS;
 	return filter;
 }
 
@@ -610,6 +615,10 @@ damos_sysfs_filter_type_names[] = {
 	{
 		.type = DAMOS_FILTER_TYPE_AGE_MS,
 		.name = "age_ms",
+	},
+	{
+		.type = DAMOS_FILTER_TYPE_REPORT_MADE,
+		.name = "report_made",
 	},
 };
 
@@ -852,6 +861,51 @@ static ssize_t damon_target_idx_store(struct kobject *kobj,
 	return err ? err : count;
 }
 
+static ssize_t filter_report_type_show(struct kobject *kobj,
+		struct kobj_attribute *attr, char *buf)
+{
+	struct damon_sysfs_scheme_filter *filter = container_of(kobj,
+			struct damon_sysfs_scheme_filter, kobj);
+	const char *name = damon_sysfs_report_type_name(filter->report_type);
+
+	return name ? sysfs_emit(buf, "%s\n", name) : -EINVAL;
+}
+
+static ssize_t filter_report_type_store(struct kobject *kobj,
+		struct kobj_attribute *attr, const char *buf, size_t count)
+{
+	struct damon_sysfs_scheme_filter *filter = container_of(kobj,
+			struct damon_sysfs_scheme_filter, kobj);
+	int err = damon_sysfs_report_type_of(buf, &filter->report_type);
+
+	return err ? err : count;
+}
+
+static ssize_t report_window_ms_show(struct kobject *kobj,
+		struct kobj_attribute *attr, char *buf)
+{
+	struct damon_sysfs_scheme_filter *filter = container_of(kobj,
+			struct damon_sysfs_scheme_filter, kobj);
+
+	return sysfs_emit(buf, "%u\n", filter->report_window_ms);
+}
+
+static ssize_t report_window_ms_store(struct kobject *kobj,
+		struct kobj_attribute *attr, const char *buf, size_t count)
+{
+	struct damon_sysfs_scheme_filter *filter = container_of(kobj,
+			struct damon_sysfs_scheme_filter, kobj);
+	unsigned int window;
+	int err = kstrtouint(buf, 0, &window);
+
+	if (err)
+		return err;
+	if (!window)
+		return -EINVAL;
+	filter->report_window_ms = window;
+	return count;
+}
+
 static void damon_sysfs_scheme_filter_release(struct kobject *kobj)
 {
 	struct damon_sysfs_scheme_filter *filter = container_of(kobj,
@@ -888,6 +942,12 @@ static struct kobj_attribute damon_sysfs_scheme_filter_max_attr =
 static struct kobj_attribute damon_sysfs_scheme_filter_damon_target_idx_attr =
 		__ATTR_RW_MODE(damon_target_idx, 0600);
 
+static struct kobj_attribute damon_sysfs_scheme_filter_filter_report_type_attr =
+		__ATTR_RW_MODE(filter_report_type, 0600);
+
+static struct kobj_attribute damon_sysfs_scheme_filter_report_window_ms_attr =
+		__ATTR_RW_MODE(report_window_ms, 0600);
+
 static struct attribute *damon_sysfs_scheme_filter_attrs[] = {
 	&damon_sysfs_scheme_filter_type_attr.attr,
 	&damon_sysfs_scheme_filter_matching_attr.attr,
@@ -898,6 +958,8 @@ static struct attribute *damon_sysfs_scheme_filter_attrs[] = {
 	&damon_sysfs_scheme_filter_min_attr.attr,
 	&damon_sysfs_scheme_filter_max_attr.attr,
 	&damon_sysfs_scheme_filter_damon_target_idx_attr.attr,
+	&damon_sysfs_scheme_filter_filter_report_type_attr.attr,
+	&damon_sysfs_scheme_filter_report_window_ms_attr.attr,
 	NULL,
 };
 ATTRIBUTE_GROUPS(damon_sysfs_scheme_filter);
@@ -2896,6 +2958,10 @@ static int damon_sysfs_add_scheme_filters(struct damos *scheme,
 		case DAMOS_FILTER_TYPE_AGE_MS:
 			filter->range_min = sysfs_filter->range_min;
 			filter->range_max = sysfs_filter->range_max;
+			break;
+		case DAMOS_FILTER_TYPE_REPORT_MADE:
+			filter->report_type = sysfs_filter->report_type;
+			filter->report_window = sysfs_filter->report_window_ms;
 			break;
 		default:
 			break;

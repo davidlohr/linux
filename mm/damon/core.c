@@ -693,8 +693,11 @@ static void damos_free_filter(struct damos_filter *f)
 	kfree(f);
 }
 
+static void damon_forget_reports(const struct damos_filter *filter);
+
 void damos_destroy_filter(struct damos_filter *f)
 {
+	damon_forget_reports(f);
 	damos_del_filter(f);
 	damos_free_filter(f);
 }
@@ -1374,6 +1377,7 @@ static int damos_commit_filter(
 	if (dst->type != src->type ||
 			(src->type == DAMOS_FILTER_TYPE_REPORT_MADE &&
 			 dst->report_type != src->report_type)) {
+		damon_forget_reports(dst);
 		dst->report_pos = 0;
 		dst->nr_reports = 0;
 	}
@@ -2374,12 +2378,22 @@ int damos_walk(struct damon_ctx *ctx, struct damos_walk_control *control)
  * @tail:	Tail of the queue.
  * @size:	Size of the queue.
  * @reports:	Array of &struct damon_report.
+ * @keep_type:	Type of the reports that a scheme has yet to collect.
+ * @keep_pos:	Place in the queue of the first report it has yet to collect.
+ * @keep_room:	Bytes of memory it has room for in reports of @keep_type.
+ * @keep_until:	When the three stop being respected, unless set again.
+ * @keep_owner:	The filter the four were last set for.
  */
 struct damon_report_queue {
 	atomic_t lock;
 	atomic_t tail;
 	unsigned int size;
 	struct damon_report *reports;
+	enum damon_report_type keep_type;
+	unsigned int keep_pos;
+	atomic_long_t keep_room;
+	unsigned long keep_until;
+	const struct damos_filter *keep_owner;
 };
 
 static struct damon_report_queue damon_report_queue;
@@ -2391,7 +2405,11 @@ static struct damon_report_queue damon_report_queue;
  * This function can be called from any context including the NMI context.
  *
  * Return: 0 on success, -EINVAL if the count of the report is 0, -EBUSY if
- * another report is being enqueued.
+ * another report is being enqueued, -ENOSPC if the report would take a place
+ * of the queue that a DAMOS_FILTER_TYPE_REPORT_MADE filter of its type has yet
+ * to pass, or if the scheme of that filter already keeps as much reported
+ * memory as its quota lets it take within the window of the filter.  The
+ * caller may submit the report again later.
  */
 int damon_submit_report(struct damon_report *report)
 {
@@ -2409,6 +2427,18 @@ int damon_submit_report(struct damon_report *report)
 		return -EBUSY;
 
 	tail = atomic_read(&queue->tail);
+	if (report->type == READ_ONCE(queue->keep_type) &&
+	    time_before(jiffies, READ_ONCE(queue->keep_until))) {
+		if (tail - READ_ONCE(queue->keep_pos) >= queue->size ||
+		    atomic_long_read(&queue->keep_room) <= 0) {
+			atomic_cmpxchg(&queue->lock, 1, 0);
+			return -ENOSPC;
+		}
+		/* the report that uses the room up may be larger than it */
+		atomic_long_sub(min(report->addr_range.end -
+					report->addr_range.start, LONG_MAX),
+				&queue->keep_room);
+	}
 	dst_report = &queue->reports[tail % queue->size];
 	raw_write_seqcount_begin(&dst_report->seq);
 	dst_report->type = report->type;
@@ -2519,6 +2549,56 @@ static unsigned int damon_copy_reports(enum damon_report_type report_type,
 			reports[nr++] = copy;
 	}
 	return nr;
+}
+
+/*
+ * damon_keep_reports() - Keep reports from being overwritten by their kind.
+ * @type:	Type of the reports.
+ * @pos:	Place in the queue of the first report to keep.
+ * @room:	Bytes of memory that reports of @type may cover from now on.
+ * @until:	Jiffies after which reports of @type are not refused any more.
+ *
+ * Called by kdamond for a scheme that collects the reports from @pos on the
+ * next time it is applied, which is expected before @until.  The last caller
+ * wins.  The four values are not set at once: a submitter that sees a part of
+ * them uses a place, a room or a time that kdamond gave before.  A report
+ * that is submitted meanwhile is taken off the room that was there before or
+ * off @room.
+ */
+static void damon_keep_reports(enum damon_report_type type, unsigned int pos,
+		unsigned long room, unsigned long until)
+{
+	struct damon_report_queue *queue = &damon_report_queue;
+
+	WRITE_ONCE(queue->keep_type, type);
+	WRITE_ONCE(queue->keep_pos, pos);
+	atomic_long_set(&queue->keep_room, min(room, LONG_MAX));
+	WRITE_ONCE(queue->keep_until, until);
+}
+
+/*
+ * Stop keeping reports for @filter, if it is the one they were last kept
+ * for.  A filter that goes away, or whose kdamond does, would otherwise
+ * leave a time behind that jiffies can come by again.
+ */
+static void damon_forget_reports(const struct damos_filter *filter)
+{
+	struct damon_report_queue *queue = &damon_report_queue;
+
+	if (READ_ONCE(queue->keep_owner) != filter)
+		return;
+	WRITE_ONCE(queue->keep_owner, NULL);
+	damon_keep_reports(DAMON_REPORT_TYPE_NONE, 0, 0, jiffies);
+}
+
+static void damon_forget_ctx_reports(struct damon_ctx *c)
+{
+	struct damos_filter *filter;
+	struct damos *s;
+
+	damon_for_each_scheme(s, c)
+		damos_for_each_core_filter(filter, s)
+			damon_forget_reports(filter);
 }
 
 /*
@@ -2927,6 +3007,35 @@ static void damos_reports_offered(struct damos *s, struct damon_region *r)
 	}
 }
 
+/*
+ * Returns how many bytes of reported memory @filter has room for: what the
+ * quota of @s can take within the window of the filter, less what the filter
+ * keeps.  A report older than the window is dropped, so more than that could
+ * not be acted on.  There is no limit without a quota.
+ */
+static unsigned long damos_filter_reports_room(struct damon_ctx *c,
+		struct damos *s, struct damos_filter *filter)
+{
+	struct damos_quota *quota = &s->quota;
+	unsigned long sz = 0;
+	u64 bound = quota->esz;
+	unsigned int i;
+
+	if (!damos_quota_is_set(quota))
+		return ULONG_MAX;
+	/* a quota that is reset at every apply counts as one per window */
+	if (quota->reset_interval) {
+		if (check_mul_overflow(bound, (u64)filter->report_window,
+					&bound))
+			return ULONG_MAX;
+		bound = div64_u64(bound, quota->reset_interval);
+	}
+	bound = clamp(bound, c->min_region_sz, ULONG_MAX);
+	for (i = 0; i < filter->nr_reports; i++)
+		sz += filter->reports[i].ar.end - filter->reports[i].ar.start;
+	return sz < bound ? bound - sz : 0;
+}
+
 /* Collect the reports for the filters of @s, which is about to be applied */
 static void damos_collect_reports(struct damos *s)
 {
@@ -2935,6 +3044,30 @@ static void damos_collect_reports(struct damos *s)
 	damos_for_each_core_filter(filter, s) {
 		if (filter->type == DAMOS_FILTER_TYPE_REPORT_MADE)
 			damos_filter_collect_reports(filter);
+	}
+}
+
+/*
+ * @s was applied.  Tell the report queue where the reports begin that the
+ * filters of @s have yet to collect and how much more they can keep: the
+ * producers of these reports then neither overwrite those nor submit more
+ * than @s can act on in time.  What the queue was told lapses if @s is not
+ * applied again when it is due, give or take.
+ */
+static void damos_keep_reports(struct damon_ctx *c, struct damos *s)
+{
+	unsigned long interval = s->apply_interval_us;
+	struct damos_filter *filter;
+
+	if (!interval)
+		interval = c->attrs.aggr_interval;
+	damos_for_each_core_filter(filter, s) {
+		if (filter->type != DAMOS_FILTER_TYPE_REPORT_MADE)
+			continue;
+		damon_keep_reports(filter->report_type, filter->report_pos,
+				damos_filter_reports_room(c, s, filter),
+				jiffies + 2 * usecs_to_jiffies(interval) + HZ);
+		WRITE_ONCE(damon_report_queue.keep_owner, filter);
 	}
 }
 
@@ -3955,6 +4088,8 @@ static noinline_for_stack void kdamond_apply_schemes(struct damon_ctx *c)
 		s->sz_ops_filter_passed_at_start = s->stat.sz_ops_filter_passed;
 		damos_set_next_apply_sis(s, c);
 		s->last_applied = NULL;
+		if (s->wmarks.activated)
+			damos_keep_reports(c, s);
 		damos_trace_stat(c, s);
 	}
 	mutex_unlock(&c->walk_control_lock);
@@ -4604,6 +4739,7 @@ static int kdamond_fn(void *data)
 		}
 	}
 done:
+	damon_forget_ctx_reports(ctx);
 	damon_destroy_targets(ctx);
 
 	kfree(ctx->regions_score_histogram);

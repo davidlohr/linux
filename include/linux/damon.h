@@ -436,7 +436,8 @@ enum damon_report_type {
  * filter is for contexts of that operations set, and a producer reports in
  * the address unit of the context.  A reported address range matches until
  * the action was tried on it or no report covered it for
- * &damos_filter->report_window.
+ * &damos_filter->report_window, whatever the count of the reports for it:
+ * the count only gives the region its priority under a quota.
  *
  * Support for the operations-handled filters depends on the running
  * &struct damon_operations.
@@ -507,6 +508,8 @@ struct damos_filter {
 	unsigned int report_pos;
 	struct damos_filter_report *reports;
 	unsigned int nr_reports;
+	/* The count of the address range the region asked for last is in */
+	unsigned int report_count;
 	/* List head for siblings. */
 	struct list_head list;
 };
@@ -638,6 +641,11 @@ struct damos {
 	 * layer-handled filters.  If true, operations layer allows it, too.
 	 */
 	bool core_filters_allowed;
+	/*
+	 * The count of the reports for the current region, if a
+	 * DAMOS_FILTER_TYPE_REPORT_MADE filter found it reported.  Else 0.
+	 */
+	unsigned int report_count;
 	/* whether to reject core/ops filters umatched regions */
 	bool core_filters_default_reject;
 	bool ops_filters_default_reject;

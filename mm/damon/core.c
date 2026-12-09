@@ -2507,6 +2507,7 @@ bool damon_report_exist(enum damon_report_type report_type,
 struct damos_filter_report {
 	struct damon_addr_range ar;
 	unsigned long time;	/* jiffies of the last report that covers it */
+	unsigned int count;	/* sum of the counts of those that do */
 };
 
 static int damos_filter_report_cmp(const void *a, const void *b)
@@ -2542,6 +2543,7 @@ static unsigned int damon_copy_reports(enum damon_report_type report_type,
 		type = report->type;
 		copy.ar = report->addr_range;
 		copy.time = report->jiffies;
+		copy.count = report->count;
 		if (read_seqcount_retry(&report->seq, seq))
 			break;
 		if (type == report_type && copy.ar.start < copy.ar.end &&
@@ -2736,6 +2738,26 @@ static bool damos_quota_is_set(struct damos_quota *quota)
 		!damos_quota_goals_empty(quota);
 }
 
+/* The priority of memory that was reported @count times: its magnitude */
+static unsigned int damos_report_score(unsigned int count)
+{
+	return fls(count) * DAMOS_MAX_SCORE / 32;
+}
+
+/*
+ * The priority of @r under the quota of @s.  A region that a
+ * DAMOS_FILTER_TYPE_REPORT_MADE filter found reported is a target for that,
+ * not for what the monitoring results say of it: the count of the reports
+ * gives the score.
+ */
+static unsigned int damos_region_score(struct damon_ctx *c,
+		struct damon_region *r, struct damos *s)
+{
+	if (s->report_count)
+		return damos_report_score(s->report_count);
+	return c->ops.get_scheme_score(c, r, s);
+}
+
 static bool damos_valid_target(struct damon_ctx *c, struct damon_region *r,
 		struct damos *s, struct damon_target *t)
 {
@@ -2744,7 +2766,7 @@ static bool damos_valid_target(struct damon_ctx *c, struct damon_region *r,
 	if (!ret || !damos_quota_is_set(&s->quota) || !c->ops.get_scheme_score)
 		return ret;
 
-	return c->ops.get_scheme_score(c, r, s) >= s->quota.min_score;
+	return damos_region_score(c, r, s) >= s->quota.min_score;
 }
 
 /*
@@ -2854,9 +2876,10 @@ static bool damos_filter_match_range(struct damon_ctx *ctx,
 /*
  * Make the @nr address ranges of @reports, which are sorted, disjoint.  Where
  * two overlap, what both cover becomes an address range of its own, with the
- * time of the later report.  Address ranges that only touch stay apart: each
- * has its own time.  Without room in @nr_max for one more, two that overlap
- * become one.
+ * time of the later report and the sum of the two counts, or UINT_MAX.  Address
+ * ranges that only touch stay apart: each has its own time and count.  Without
+ * room in @nr_max for one more, two that overlap become one, with the higher
+ * of the two counts.
  *
  * Returns the number of address ranges.
  */
@@ -2885,8 +2908,12 @@ static unsigned int damos_filter_overlay_reports(
 			swap(*a, *b);
 		if (time_after(b->time, a->time))
 			a->time = b->time;
-		if (a->ar.start < b->ar.start)
+		if (a->ar.start < b->ar.start) {
 			a->ar.end = max(a->ar.end, b->ar.end);
+			a->count = max(a->count, b->count);
+		} else if (check_add_overflow(a->count, b->count, &a->count)) {
+			a->count = UINT_MAX;
+		}
 		if (a->ar.end >= b->ar.end) {
 			memmove(b, b + 1, (end - b - 1) * sizeof(*b));
 			nr--;
@@ -3097,12 +3124,15 @@ static bool damos_filter_match(struct damon_ctx *ctx, struct damon_target *t,
 		matched = damos_filter_match_range(ctx, t, r, start, end, err);
 		break;
 	case DAMOS_FILTER_TYPE_REPORT_MADE:
+		filter->report_count = 0;
 		report = damos_filter_report(filter, r->ar.start);
 		if (!report)
 			break;
 		start = ALIGN_DOWN(report->ar.start, min_region_sz);
 		end = ALIGN(report->ar.end, min_region_sz);
 		matched = damos_filter_match_range(ctx, t, r, start, end, err);
+		if (matched)
+			filter->report_count = report->count;
 		break;
 	case DAMOS_FILTER_TYPE_PROBE_HITS_WSUM:
 		wsum = damon_probe_hits_wsum(r, false, true, ctx);
@@ -3130,11 +3160,15 @@ static bool damos_core_filter_out(struct damon_ctx *ctx, struct damon_target *t,
 	int err;
 
 	s->core_filters_allowed = false;
+	s->report_count = 0;
 	damos_for_each_core_filter(filter, s) {
 		matching = damos_filter_match(ctx, t, r, filter,
 				ctx->min_region_sz, &err);
 		if (err)
 			return true;
+		if (filter->type == DAMOS_FILTER_TYPE_REPORT_MADE &&
+				filter->report_count)
+			s->report_count = filter->report_count;
 		if (matching) {
 			if (filter->allow)
 				s->core_filters_allowed = true;
@@ -3999,7 +4033,7 @@ static void damos_adjust_quota(struct damon_ctx *c, struct damos *s)
 		damon_for_each_region(r, t) {
 			if (!__damos_valid_target(r, s, c, t))
 				continue;
-			score = c->ops.get_scheme_score(c, r, s);
+			score = damos_region_score(c, r, s);
 			c->regions_score_histogram[score] +=
 				damon_sz_region(r);
 			if (score > max_score)

@@ -3172,6 +3172,7 @@ static ssize_t producer_state_store(struct kobject *kobj,
 			return -EINVAL;
 		report.type = DAMON_REPORT_TYPE_USER_REPORT;
 		report.addr_range = producer->addr_range;
+		report.count = 1;
 		err = damon_submit_report(&report);
 		if (err)
 			return err;

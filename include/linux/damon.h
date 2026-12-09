@@ -776,10 +776,13 @@ enum damon_report_type {
  *
  * @type:	Type of the report.
  * @addr_range:	The address range of the memory to report for.
+ * @count:	How many times the producer observed in @addr_range what the
+ *		report is for.  1 if it only knows that it did.  Not 0.
  */
 struct damon_report {
 	enum damon_report_type type;
 	struct damon_addr_range addr_range;
+	unsigned int count;
 /* private: */
 	/* when this report is generated */
 	unsigned long jiffies;

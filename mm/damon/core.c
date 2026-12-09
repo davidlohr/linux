@@ -2368,7 +2368,8 @@ static struct damon_report_queue damon_report_queue;
  *
  * This function can be called from any context including the NMI context.
  *
- * Return: 0 on success, negative error code otherwise.
+ * Return: 0 on success, -EINVAL if the count of the report is 0, -EBUSY if
+ * another report is being enqueued.
  */
 int damon_submit_report(struct damon_report *report)
 {
@@ -2377,6 +2378,8 @@ int damon_submit_report(struct damon_report *report)
 	int lock_old_val;
 	unsigned int tail;
 
+	if (!report->count)
+		return -EINVAL;
 	queue = &damon_report_queue;
 	report->jiffies = jiffies;
 	lock_old_val = atomic_cmpxchg(&queue->lock, 0, 1);
@@ -2388,6 +2391,7 @@ int damon_submit_report(struct damon_report *report)
 	raw_write_seqcount_begin(&dst_report->seq);
 	dst_report->type = report->type;
 	dst_report->addr_range = report->addr_range;
+	dst_report->count = report->count;
 	dst_report->jiffies = report->jiffies;
 	raw_write_seqcount_end(&dst_report->seq);
 	/*
